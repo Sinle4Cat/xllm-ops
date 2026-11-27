@@ -36,8 +36,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "aclnn_matmul_nz_decode.h"
-#include "aclnn_shared_expert_matmul_nz.h"
+#include "aclnnop/aclnn_matmul_nz_decode.h"
+#include "aclnnop/aclnn_shared_expert_matmul_nz.h"
 
 namespace {
 
