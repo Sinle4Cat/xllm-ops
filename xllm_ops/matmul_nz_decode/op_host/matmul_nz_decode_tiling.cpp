@@ -35,6 +35,32 @@ bool has_shape(const gert::Shape& shape, std::initializer_list<int64_t> dims) {
   return true;
 }
 
+std::string shape_string(const gert::Shape& shape) {
+  std::string result = "[";
+  for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+    if (i != 0) {
+      result += ",";
+    }
+    result += std::to_string(shape.GetDim(i));
+  }
+  return result + "]";
+}
+
+template <class StorageShape, class TensorDesc>
+void log_tensor(const char* name,
+                const StorageShape* shape,
+                const TensorDesc* desc) {
+  std::fprintf(stderr,
+               "MatmulNzDecode %s: origin=%s storage=%s "
+               "origin_format=%d storage_format=%d dtype=%d\n",
+               name,
+               shape_string(shape->GetOriginShape()).c_str(),
+               shape_string(shape->GetStorageShape()).c_str(),
+               static_cast<int>(desc->GetOriginFormat()),
+               static_cast<int>(desc->GetStorageFormat()),
+               static_cast<int>(desc->GetDataType()));
+}
+
 struct KernelConfig {
   uint64_t key;
   uint32_t tasks;
@@ -102,6 +128,16 @@ ge::graphStatus tiling_func(gert::TilingContext* context) {
                  {n_panels, k_dim / 16, 16, 16}) ||
       !has_shape(y->GetOriginShape(), {matmul_nz_decode::kM, n_dim}) ||
       !has_shape(y->GetStorageShape(), {matmul_nz_decode::kM, n_dim})) {
+    log_tensor("x", x, x_desc);
+    log_tensor("weight", weight, weight_desc);
+    log_tensor("y", y, y_desc);
+    std::fprintf(stderr,
+                 "MatmulNzDecode expected: x=[16,%lld] "
+                 "weight_nz=[%lld,%lld,16,16] y=[16,%lld]\n",
+                 static_cast<long long>(k_dim),
+                 static_cast<long long>(n_panels),
+                 static_cast<long long>(k_dim / 16),
+                 static_cast<long long>(n_dim));
     return reject("物理 shape 须与 ND 和 NZ[N1,K1,K0,N0] 轴顺序一致");
   }
   if (context->GetPlatformInfo() == nullptr) {
