@@ -57,6 +57,10 @@ static ge::graphStatus XllmP2pAllreduceAddRmsNormTilingFunc(gert::TilingContext*
     if (ws == nullptr) return ge::GRAPH_FAILED;
     ws[0] = 0;
 
+    // TilingKey 1: Direct-IPC 2-rank (peer_ipc provided, zero GM state lookup)
+    // TilingKey 2: Native CATCCOS::Arch::ShmemComm + ACLSHMEM multi-rank (peer_ipc == nullptr)
+    const bool useShmem = (context->GetOptionalInputDesc(4) == nullptr);
+    context->SetTilingKey(useShmem ? 2ULL : 1ULL);
     context->SetBlockDim(numCores);
     return ge::GRAPH_SUCCESS;
 }

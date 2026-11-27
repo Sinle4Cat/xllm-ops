@@ -9,11 +9,35 @@ if (BUILD_OPEN_PROJECT)
     )
 endif()
 
+string(TOLOWER "${SOC_VERSION}" _P2P_AR_SOC_LOWER)
+string(TOLOWER "${ASCEND_COMPUTE_UNIT}" _P2P_AR_UNIT_LOWER)
+if(_P2P_AR_SOC_LOWER MATCHES "ascend950" OR _P2P_AR_UNIT_LOWER MATCHES "ascend950")
+    set(_P2P_AR_CATLASS_ARCH "-DCATLASS_ARCH=3510")
+else()
+    set(_P2P_AR_CATLASS_ARCH "-DCATLASS_ARCH=2201")
+endif()
+
+# TilingKey 1: Direct-IPC 2-rank; TilingKey 2: CATCCOS + ACLSHMEM multi-rank
+add_ops_tiling_keys(
+    OP_NAME XllmP2pAllreduceAddRmsNorm
+    TILING_KEYS 1 2
+)
+
 add_ops_compile_options(
     OP_NAME XllmP2pAllreduceAddRmsNorm
     OPTIONS
+        ${_P2P_AR_CATLASS_ARCH}
         -Wno-deprecated-declarations
+        -Wno-ignored-attributes
+        -Wno-macro-redefined
         -Wno-error
+        -I${ASCEND_CANN_PACKAGE_PATH}/include
+        -I${OPS_ADV_UTILS_KERNEL_INC}
+        -I${CMAKE_SOURCE_DIR}/../third_party/catlass/include
+        -I${CMAKE_SOURCE_DIR}/../third_party/catccos/include
+        -I${CMAKE_SOURCE_DIR}/../third_party/shmem/include
+        -I${CMAKE_SOURCE_DIR}/../third_party/shmem/src
+        -I${CMAKE_SOURCE_DIR}/../third_party/shmem/src/device
 )
 
 if (NOT BUILD_OPS_RTY_KERNEL)

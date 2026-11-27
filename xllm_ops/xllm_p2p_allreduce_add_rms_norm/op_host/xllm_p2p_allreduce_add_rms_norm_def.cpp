@@ -28,7 +28,7 @@ public:
             .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("local_ipc").ParamType(REQUIRED).DataType({ge::DT_UINT8})
             .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("peer_ipc").ParamType(REQUIRED).DataType({ge::DT_UINT8})
+        this->Input("peer_ipc").ParamType(OPTIONAL).DataType({ge::DT_UINT8})
             .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("local_gen").ParamType(REQUIRED).DataType({ge::DT_INT64})
             .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});

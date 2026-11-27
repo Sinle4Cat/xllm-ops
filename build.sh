@@ -34,6 +34,9 @@ show_help() {
     echo '  --build-transformer  Build ops-transformer third-party ops (default: enabled)'
     echo '  --no-build-transformer  Skip building ops-transformer third-party ops'
     echo '  --no-install-transformer  Build ops-transformer but do not install its artifacts'
+    echo '  --build-shmem        Build ACLSHMEM runtime library (default: enabled)'
+    echo '  --no-build-shmem     Skip building ACLSHMEM runtime library'
+    echo '  --no-install-shmem   Build ACLSHMEM but do not install its artifacts'
     echo '  --no-build-flash     Skip building flash-linear-attention-npu third-party ops'
     echo '  --no-install-flash   Build flash-linear-attention-npu but do not install its wheel'
     echo "  -h, --help          Show this help message"
@@ -55,6 +58,8 @@ parse_args() {
     COMPUTE_UNIT=""
     BUILD_TRANSFORMER="true"
     INSTALL_TRANSFORMER="true"
+    BUILD_SHMEM="true"
+    INSTALL_SHMEM="true"
     BUILD_FLASH="true"
     INSTALL_FLASH="true"
 
@@ -75,6 +80,15 @@ parse_args() {
                 ;;
             --no-install-transformer)
                 INSTALL_TRANSFORMER="false"
+                ;;
+            --build-shmem)
+                BUILD_SHMEM="true"
+                ;;
+            --no-build-shmem)
+                BUILD_SHMEM="false"
+                ;;
+            --no-install-shmem)
+                INSTALL_SHMEM="false"
                 ;;
             --no-build-flash)
                 BUILD_FLASH="false"
@@ -415,6 +429,38 @@ build_flash_linear_attention() {
 }
 
 # ============================================================================
+# 构建 ACLSHMEM 三方运行库 (third_party/shmem)
+# ============================================================================
+build_aclshmem() {
+    if [[ "${BUILD_SHMEM}" != "true" ]]; then
+        echo ">>> Skip ACLSHMEM build (--no-build-shmem)"
+        return 0
+    fi
+
+    local shmem_script="${BASE_DIR}/build_shmem.sh"
+    if [[ ! -f "${shmem_script}" ]]; then
+        echo "[WARN] build_shmem.sh not found, skip ACLSHMEM build: ${shmem_script}"
+        return 0
+    fi
+
+    local soc="${SOC_VERSION_LIST[0]}"
+    if [[ "${soc}" == "ascend310p" ]]; then
+        echo ">>> Skip ACLSHMEM build: ascend310p does not support ACLSHMEM HCCS P2P"
+        return 0
+    fi
+
+    local -a shmem_args=(all)
+    if [[ -n "${soc}" ]]; then
+        shmem_args+=(--soc="${soc}")
+    fi
+    if [[ "${INSTALL_SHMEM}" != "true" ]]; then
+        echo "[INFO] ACLSHMEM artifact installation disabled (--no-install-shmem)"
+        shmem_args+=(--no-install)
+    fi
+    stdbuf -oL bash "${shmem_script}" "${shmem_args[@]}"
+}
+
+# ============================================================================
 # 主流程
 # ============================================================================
 main() {
@@ -423,6 +469,7 @@ main() {
     run_build
     install_artifacts
     update_vendor_config
+    build_aclshmem
     build_flash_linear_attention
     build_ops_transformer
 }

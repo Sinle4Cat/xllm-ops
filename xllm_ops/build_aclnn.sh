@@ -95,19 +95,23 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
 elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
     log "matched SOC branch: ascend910b"
     # ASCEND910B (A2) series
-    # dependency: catlass
+    # dependency: catlass, catccos, shmem
     git config --global --add safe.directory "$ROOT_DIR"
     CATLASS_PATH=${ROOT_DIR}/../third_party/catlass/include
-    if [[ ! -d "${CATLASS_PATH}" ]]; then
-        echo "dependency catlass is missing, try to fetch it..."
-        if ! git submodule update --init --recursive; then
+    CATCCOS_PATH=${ROOT_DIR}/../third_party/catccos/include
+    SHMEM_INC_PATH=${ROOT_DIR}/../third_party/shmem/include
+    if [[ ! -d "${CATLASS_PATH}" || ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
+        echo "dependency catlass/catccos/shmem is missing, try to fetch submodules..."
+        if ! git submodule update --init --recursive third_party/catlass third_party/catccos third_party/shmem; then
             echo "fetch failed"
             exit 1
         fi
     fi
     ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
-    export CPATH=${ABSOLUTE_CATLASS_PATH}:${CPATH}
-    log "catlass include=${ABSOLUTE_CATLASS_PATH}"
+    ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
+    ABSOLUTE_SHMEM_PATH=$(cd "${ROOT_DIR}/../third_party/shmem" && pwd)
+    export CPATH=${ABSOLUTE_CATLASS_PATH}:${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${ABSOLUTE_SHMEM_PATH}/src:${ABSOLUTE_SHMEM_PATH}/src/device:${CPATH}
+    log "catlass include=${ABSOLUTE_CATLASS_PATH}, catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem=${ABSOLUTE_SHMEM_PATH}"
 
     CUSTOM_OPS_ARRAY=(
         "sparse_flash_attention_lse"
@@ -197,16 +201,23 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
 elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     log "matched SOC branch: ascend910_93"
     # ASCEND910C (A3) series
-    # dependency: catlass
+    # dependency: catlass, catccos, shmem
     git config --global --add safe.directory "$ROOT_DIR"
     CATLASS_PATH=${ROOT_DIR}/../third_party/catlass/include
-    if [[ ! -d "${CATLASS_PATH}" ]]; then
-        echo "dependency catlass is missing, try to fetch it..."
-        if ! git submodule update --init --recursive; then
+    CATCCOS_PATH=${ROOT_DIR}/../third_party/catccos/include
+    SHMEM_INC_PATH=${ROOT_DIR}/../third_party/shmem/include
+    if [[ ! -d "${CATLASS_PATH}" || ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
+        echo "dependency catlass/catccos/shmem is missing, try to fetch submodules..."
+        if ! git submodule update --init --recursive third_party/catlass third_party/catccos third_party/shmem; then
             echo "fetch failed"
             exit 1
         fi
     fi
+    ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
+    ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
+    ABSOLUTE_SHMEM_PATH=$(cd "${ROOT_DIR}/../third_party/shmem" && pwd)
+    export CPATH=${ABSOLUTE_CATLASS_PATH}:${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${ABSOLUTE_SHMEM_PATH}/src:${ABSOLUTE_SHMEM_PATH}/src/device:${CPATH}
+    log "catlass include=${ABSOLUTE_CATLASS_PATH}, catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem=${ABSOLUTE_SHMEM_PATH}"
     
     CUSTOM_OPS_ARRAY=(
         "sparse_flash_attention_lse"
@@ -316,19 +327,23 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
 elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     log "matched SOC branch: ascend950"
     # ASCEND950 (A5) series, real compile arch: ascend910_95
-    # dependency: catlass
+    # dependency: catlass, catccos, shmem
     git config --global --add safe.directory "$ROOT_DIR"
     CATLASS_PATH=${ROOT_DIR}/../third_party/catlass/include
-    if [[ ! -d "${CATLASS_PATH}" ]]; then
-        echo "dependency catlass is missing, try to fetch it..."
-        if ! git submodule update --init --recursive; then
+    CATCCOS_PATH=${ROOT_DIR}/../third_party/catccos/include
+    SHMEM_INC_PATH=${ROOT_DIR}/../third_party/shmem/include
+    if [[ ! -d "${CATLASS_PATH}" || ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
+        echo "dependency catlass/catccos/shmem is missing, try to fetch submodules..."
+        if ! git submodule update --init --recursive third_party/catlass third_party/catccos third_party/shmem; then
             echo "fetch failed"
             exit 1
         fi
     fi
     ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
-    export CPATH=${ABSOLUTE_CATLASS_PATH}:${CPATH}
-    log "catlass include=${ABSOLUTE_CATLASS_PATH}"
+    ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
+    ABSOLUTE_SHMEM_PATH=$(cd "${ROOT_DIR}/../third_party/shmem" && pwd)
+    export CPATH=${ABSOLUTE_CATLASS_PATH}:${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${ABSOLUTE_SHMEM_PATH}/src:${ABSOLUTE_SHMEM_PATH}/src/device:${CPATH}
+    log "catlass include=${ABSOLUTE_CATLASS_PATH}, catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem=${ABSOLUTE_SHMEM_PATH}"
 
     CUSTOM_OPS_ARRAY=(
         "ada_rms_norm"

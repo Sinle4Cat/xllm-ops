@@ -1,6 +1,12 @@
 [submodule "third_party/catlass"]
 	path = third_party/catlass
 	url = https://gitcode.com/cann/catlass.git
+[submodule "third_party/catccos"]
+	path = third_party/catccos
+	url = https://gitcode.com/cann/catccos.git
+[submodule "third_party/shmem"]
+	path = third_party/shmem
+	url = https://gitcode.com/cann/shmem.git
 [submodule "third_party/pto-isa"]
 	path = third_party/pto-isa
 	url = https://gitcode.com/cann/pto-isa.git

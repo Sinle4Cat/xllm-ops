@@ -20,10 +20,23 @@ static ge::graphStatus XllmP2pAllgatherDim1InferShape(gert::InferShapeContext* c
 {
     const auto* xShape = context->GetInputShape(0);
     if (xShape == nullptr || xShape->GetDimNum() != 2) return ge::GRAPH_FAILED;
+    int64_t worldSize = 2;
+    const auto* attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const int64_t* pRank = attrs->GetAttrPointer<int64_t>(0);
+        // Backward-compatible ABI:
+        //   rank >= 0 -> 2-rank mode (worldSize = 2)
+        //   rank <  0 -> ACLSHMEM multi-rank mode (worldSize = -rank in [2..8])
+        if (pRank != nullptr && *pRank < 0) {
+            worldSize = -(*pRank);
+            if (worldSize < 2 || worldSize > 8) return ge::GRAPH_FAILED;
+        }
+    }
+
     auto* outShape = context->GetOutputShape(0);
     outShape->SetDimNum(2);
     outShape->SetDim(0, xShape->GetDim(0));
-    outShape->SetDim(1, xShape->GetDim(1) * 2);
+    outShape->SetDim(1, xShape->GetDim(1) * worldSize);
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmP2pAllgatherDim1InferDataType(gert::InferDataTypeContext* context)
