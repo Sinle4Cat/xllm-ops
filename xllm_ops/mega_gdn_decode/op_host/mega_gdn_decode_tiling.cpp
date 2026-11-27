@@ -1,6 +1,7 @@
 #include "mega_gdn_decode_tiling.h"
 
 #include <algorithm>
+#include <cstdint>
 
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -17,7 +18,27 @@ constexpr int64_t kConvStateLen = 3;
 constexpr int64_t kMaxNumCacheSlots = 1024;
 constexpr int64_t kMaxBatchSize = 32;
 constexpr size_t kFlaSsmStateLayoutAttr = 0;
-constexpr uint64_t kNonFlaTilingKeyOffset = 10;
+
+// Multi-concurrency kernel templates:
+//   101 / 111 : SMALL_SINGLE_GRP   (qkGroups <= aivCoreNum: 1 QK-group/core, zero-sync AIV_ONLY, B=1..6!)
+//   102 / 112 : UPFRONT_COALESCED  (qkGroups >  aivCoreNum, single-batch & maxGrp*tiles<=16 & maxGrp<=4:
+//                                   Bresenham batch-major zero-sync AIV_ONLY, 1-shot upfront coalesced
+//                                   Conv1d+SiLU+NormQK, ZERO Conv DMAs in SSM loop, ZERO V->S gate stall!
+//                                   Primary B=8, 12, 16, 24 & TP2/TP4/27B/NV8/NV32 engine!)
+//   103 / 113 : MULTI_GRP_STREAM   (qkGroups >  aivCoreNum, large multi-batch / TP1 / B=32:
+//                                   Bresenham batch-major zero-sync AIV_ONLY with overlapped per-group Conv1d
+//                                   and ZERO V->S gate stall!)
+//   2001/2011 : SPLIT_INDICES      (2D [B, 2] state indices with -1 padding, MIX_AIV_1_0 0:1)
+constexpr uint64_t kKeySmallSingleFla = 101;
+constexpr uint64_t kKeySmallSingleNonFla = 111;
+constexpr uint64_t kKeyUpfrontPureFla = 104;
+constexpr uint64_t kKeyUpfrontPureNonFla = 114;
+constexpr uint64_t kKeyUpfrontCoalescedFla = 102;
+constexpr uint64_t kKeyUpfrontCoalescedNonFla = 112;
+constexpr uint64_t kKeyMultiGrpStreamFla = 103;
+constexpr uint64_t kKeyMultiGrpStreamNonFla = 113;
+constexpr uint64_t kKeySplitIdxFla = 2001;
+constexpr uint64_t kKeySplitIdxNonFla = 2011;
 
 bool IsSupportedShape(int64_t numKHeads, int64_t numVHeads) {
   if (numKHeads < 1 || numKHeads > 16 || (numKHeads & (numKHeads - 1)) != 0 ||
@@ -52,10 +73,8 @@ ge::graphStatus GetShapeInfo(gert::TilingContext* context,
   const gert::Shape& convWeight = convWeightShape->GetStorageShape();
   const gert::Shape& convState = convStateShape->GetStorageShape();
   const gert::Shape& ssmState = ssmStateShape->GetStorageShape();
-  const gert::Shape& readStateIndices =
-      readStateIndicesShape->GetStorageShape();
-  const gert::Shape& writeStateIndices =
-      writeStateIndicesShape->GetStorageShape();
+  const gert::Shape& readStateIndices = readStateIndicesShape->GetStorageShape();
+  const gert::Shape& writeStateIndices = writeStateIndicesShape->GetStorageShape();
   if (qkv.GetDimNum() != 2 || z.GetDimNum() != 3 ||
       convWeight.GetDimNum() != 2 || convState.GetDimNum() != 3 ||
       ssmState.GetDimNum() != 4) {
@@ -99,6 +118,22 @@ ge::graphStatus GetShapeInfo(gert::TilingContext* context,
   return ge::GRAPH_SUCCESS;
 }
 
+bool AllCoresSingleBatchUpfront(uint32_t B, uint32_t NK, uint32_t NV, uint32_t coreNum,
+                                uint32_t maxGrp, uint32_t maxTiles, uint32_t maxHeads) {
+  const uint32_t totalGroups = B * NK;
+  const uint32_t ratio = NV / NK;
+  const uint32_t tilesPerGrp = 2 + ratio;
+  for (uint32_t c = 0; c < coreNum; ++c) {
+    const uint32_t gs = (c * totalGroups) / coreNum;
+    const uint32_t ge = ((c + 1) * totalGroups) / coreNum;
+    if (ge <= gs) continue;
+    const uint32_t cnt = ge - gs;
+    if (cnt > maxGrp || cnt * tilesPerGrp > maxTiles || cnt * ratio > maxHeads) return false;
+    if (gs / NK != (ge - 1) / NK) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
@@ -112,11 +147,7 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   int64_t numVHeads = 0;
   int64_t numKHeads = 0;
   bool splitIndices = false;
-  if (GetShapeInfo(context,
-                   batchSize,
-                   convTileCount,
-                   numVHeads,
-                   numKHeads,
+  if (GetShapeInfo(context, batchSize, convTileCount, numVHeads, numKHeads,
                    splitIndices) != ge::GRAPH_SUCCESS) {
     return ge::GRAPH_FAILED;
   }
@@ -129,6 +160,7 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                       context->GetRawTilingData()->GetCapacity());
   context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+
   const auto* attrs = context->GetAttrs();
   const bool* flaSsmStateLayout =
       attrs == nullptr ? nullptr
@@ -136,38 +168,47 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   if (flaSsmStateLayout == nullptr) {
     return ge::GRAPH_FAILED;
   }
-  uint64_t tilingKey = batchSize == 1 ? 2 : 1;
-  if (!*flaSsmStateLayout) {
-    tilingKey += kNonFlaTilingKeyOffset;
-  }
-  if (splitIndices) {
-    tilingKey = *flaSsmStateLayout ? 2001 : 2011;
-  }
-  context->SetTilingKey(tilingKey);
+  const bool isFla = *flaSsmStateLayout;
 
   auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-  const uint32_t aicCoreNum = platform.GetCoreNumAic();
   const uint32_t aivCoreNum = platform.GetCoreNumAiv();
-  const bool isAscend950 =
-      platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
-  const uint32_t headCount = static_cast<uint32_t>(batchSize * numVHeads);
-  const uint32_t convTaskCount = static_cast<uint32_t>(convTileCount);
-  const uint32_t taskCount = batchSize == 1 && !isAscend950
-                                 ? std::max((convTaskCount + 1) / 2, headCount)
-                                 : std::max(convTaskCount, headCount);
-  const uint32_t usedAivCoreNum = std::min(taskCount, aivCoreNum);
-  const uint32_t blockDim =
-      isAscend950
-          ? usedAivCoreNum
-          : platform.CalcTschBlockDim(usedAivCoreNum, aicCoreNum, aivCoreNum);
+  const uint32_t totalHeads = static_cast<uint32_t>(batchSize * numVHeads);
+  const uint32_t qkGroups = static_cast<uint32_t>(batchSize * numKHeads);
+  const uint32_t convTasks = static_cast<uint32_t>(convTileCount);
+
+  uint64_t tilingKey = 0;
+  uint32_t blockDim = aivCoreNum;
+
+  if (splitIndices) {
+    tilingKey = isFla ? kKeySplitIdxFla : kKeySplitIdxNonFla;
+    blockDim = std::min(std::max(convTasks, totalHeads), aivCoreNum);
+  } else if (qkGroups <= aivCoreNum) {
+    tilingKey = isFla ? kKeySmallSingleFla : kKeySmallSingleNonFla;
+    blockDim = qkGroups;
+  } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
+                                        static_cast<uint32_t>(numKHeads),
+                                        static_cast<uint32_t>(numVHeads),
+                                        aivCoreNum, 3, 12, 8)) {
+    // Primary B=8, 12, 16 (TP=2, TP=4, NV=8, NonFla) zero-bubble pure-burst engine!
+    tilingKey = isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla;
+    blockDim = aivCoreNum;
+  } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
+                                        static_cast<uint32_t>(numKHeads),
+                                        static_cast<uint32_t>(numVHeads),
+                                        aivCoreNum, 4, 16, 16)) {
+    // B=24, 27B B=16, NV=32 B=16 upfront coalesced engine
+    tilingKey = isFla ? kKeyUpfrontCoalescedFla : kKeyUpfrontCoalescedNonFla;
+    blockDim = aivCoreNum;
+  } else {
+    tilingKey = isFla ? kKeyMultiGrpStreamFla : kKeyMultiGrpStreamNonFla;
+    blockDim = aivCoreNum;
+  }
+
   if (blockDim == 0) {
     return ge::GRAPH_FAILED;
   }
-
+  context->SetTilingKey(tilingKey);
   context->SetBlockDim(blockDim);
-  if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
-    return ge::GRAPH_FAILED;
-  }
 
   size_t* workspaceSizes = context->GetWorkspaceSizes(1);
   workspaceSizes[0] = platform.GetLibApiWorkSpaceSize();
