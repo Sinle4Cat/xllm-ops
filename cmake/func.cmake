@@ -242,19 +242,26 @@ function(add_ops_info_target)
     endif()
     set(CUSTOM_OPS_INFO_DIR ${CUSTOM_DIR}/op_impl/ai_core/tbe/config/${OPINFO_COMPUTE_UNIT})
 
-    set(OPS_INFO_INI          ${base_aclnn_binary_dir}/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
-    set(OPS_INFO_INNER_INI    ${base_aclnn_binary_dir}/inner/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
-    set(OPS_INFO_EXCLUDE_INI  ${base_aclnn_binary_dir}/exc/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
+    # opbuild emits metadata only for groups included in the selected operators.
+    set(OPS_INFO_INPUTS)
+    set(OPS_INFO_NAME aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
+    if(generate_aclnn_srcs)
+        list(APPEND OPS_INFO_INPUTS ${base_aclnn_binary_dir}/${OPS_INFO_NAME})
+    endif()
+    if(generate_aclnn_inner_srcs)
+        list(APPEND OPS_INFO_INPUTS ${base_aclnn_binary_dir}/inner/${OPS_INFO_NAME})
+    endif()
+    if(generate_exclude_proto_srcs)
+        list(APPEND OPS_INFO_INPUTS ${base_aclnn_binary_dir}/exc/${OPS_INFO_NAME})
+    endif()
 
     add_custom_command(OUTPUT ${OPS_INFO_JSON}
             COMMAND ${HI_PYTHON} ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
-            ${OPS_INFO_INI}
-            ${OPS_INFO_INNER_INI}
-            ${OPS_INFO_EXCLUDE_INI}
+            ${OPS_INFO_INPUTS}
             ${OPS_INFO_JSON}
             COMMAND mkdir -p ${CUSTOM_OPS_INFO_DIR}
             COMMAND cp -f ${OPS_INFO_JSON} ${CUSTOM_OPS_INFO_DIR}
-            DEPENDS ${OPS_INFO_INI} ${OPS_INFO_INNER_INI} ${OPS_INFO_EXCLUDE_INI}
+            DEPENDS ${generate_aclnn_srcs} ${generate_aclnn_inner_srcs} ${generate_exclude_proto_srcs}
                     ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
                     ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY}
     )

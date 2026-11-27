@@ -176,6 +176,20 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "xllm_chunk_kda_fwd_prepare"
         "pre_process_fwd_kernel_merged"
         "merge_fwd_bwd_kernel"
+
+        ### Qwen3.5 / MoE / CascadeFlashDecode / P2P Ascend C Ops ###
+        "cascade_flash_decode"
+        "xllm_fused_moe_decode"
+        "xllm_gamma_add_rms_norm"
+        "xllm_lse_merge_bsh_tnd"
+        "xllm_moe_combine_shared_gate"
+        "xllm_moe_gating_topk8"
+        "xllm_moe_swiglu_gating"
+        "xllm_p2p_allgather_dim1"
+        "xllm_p2p_allreduce_add_rms_norm"
+        "xllm_split_ba"
+        "xllm_split_qkv_rmsnorm_mrope"
+        "xllm_split_qkvzba"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -269,6 +283,20 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "rec_constrained_top_k"
         "laser_attention"
         "layer_norm_fwd"
+
+        ### Qwen3.5 / MoE / CascadeFlashDecode / P2P Ascend C Ops ###
+        "cascade_flash_decode"
+        "xllm_fused_moe_decode"
+        "xllm_gamma_add_rms_norm"
+        "xllm_lse_merge_bsh_tnd"
+        "xllm_moe_combine_shared_gate"
+        "xllm_moe_gating_topk8"
+        "xllm_moe_swiglu_gating"
+        "xllm_p2p_allgather_dim1"
+        "xllm_p2p_allreduce_add_rms_norm"
+        "xllm_split_ba"
+        "xllm_split_qkv_rmsnorm_mrope"
+        "xllm_split_qkvzba"
     )
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
     if [[ "${CANN_TOOLKIT_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
