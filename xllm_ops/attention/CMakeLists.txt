@@ -11,6 +11,9 @@
 set(OPTEST_NAME optest_${PKG_NAME})
 
 file(GLOB CURRENT_DIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
+# The imported FIA source tree uses the CANN ops-transformer build.
+list(REMOVE_ITEM CURRENT_DIRS fused_infer_attention_score)
+
 foreach(SUB_DIR ${CURRENT_DIRS})
     if (DEFINED ASCEND_OP_NAME AND NOT "${ASCEND_OP_NAME}" STREQUAL "")
         if (NOT "${ASCEND_OP_NAME}" STREQUAL "all" AND NOT "${ASCEND_OP_NAME}" STREQUAL "ALL")
