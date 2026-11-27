@@ -268,6 +268,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "multi_latent_attention"
         "pp_matmul_opt"
         "quant_matmul_nz_decode"
+        "matmul_nz_decode"
+        "shared_expert_matmul_nz"
         "recurrent_gated_delta_rule"
         "dequant_situ_quant"
         "replace_token"
