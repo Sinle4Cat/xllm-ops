@@ -3,7 +3,7 @@
 add_op_to_compiled_list()
 
 if(BUILD_OPEN_PROJECT)
-    target_sources(op_host_aclnn PRIVATE shared_expert_matmul_nz_def.cpp)
+    target_sources(op_host_aclnnInner PRIVATE shared_expert_matmul_nz_def.cpp)
 endif()
 
 add_ops_tiling_keys(
@@ -19,5 +19,5 @@ add_ops_compile_options(
 )
 
 if(NOT BUILD_OPS_RTY_KERNEL)
-    add_modules_sources(OPTYPE shared_expert_matmul_nz ACLNNTYPE aclnn)
+    add_modules_sources(OPTYPE shared_expert_matmul_nz ACLNNTYPE aclnn_inner)
 endif()

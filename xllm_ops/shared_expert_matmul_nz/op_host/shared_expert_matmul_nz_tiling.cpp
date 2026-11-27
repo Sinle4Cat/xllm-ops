@@ -37,6 +37,14 @@ bool HasFormat(const gert::CompileTimeTensorDesc* desc, ge::Format format) {
          ge::GetPrimaryFormat(desc->GetStorageFormat()) == format;
 }
 
+bool HasNzStorageShape(const gert::StorageShape& shape, int64_t columns) {
+  // ACLNN/Nnopbase normalizes a private-format input to the logical 2D
+  // storage view. The public ACLNN wrapper validates the raw 4D storage
+  // before that normalization. Direct GE callers retain the 4D shape.
+  return HasShape(shape.GetStorageShape(), {2048, columns}) ||
+         HasShape(shape.GetStorageShape(), {(columns + 15) / 16, 128, 16, 16});
+}
+
 ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (context == nullptr || context->GetPlatformInfo() == nullptr) {
     return Reject("缺少 tiling context 或芯片平台信息");
@@ -64,9 +72,9 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (!HasShape(x->GetOriginShape(), {16, 2048}) ||
       !HasShape(x->GetStorageShape(), {16, 2048}) ||
       !HasShape(gate_up->GetOriginShape(), {2048, 512}) ||
-      !HasShape(gate_up->GetStorageShape(), {32, 128, 16, 16}) ||
+      !HasNzStorageShape(*gate_up, 512) ||
       !HasShape(scalar->GetOriginShape(), {2048, 1}) ||
-      !HasShape(scalar->GetStorageShape(), {1, 128, 16, 16}) ||
+      !HasNzStorageShape(*scalar, 1) ||
       !HasShape(gate_up_out->GetOriginShape(), {16, 512}) ||
       !HasShape(gate_up_out->GetStorageShape(), {16, 512}) ||
       !HasShape(scalar_out->GetOriginShape(), {16, 1}) ||

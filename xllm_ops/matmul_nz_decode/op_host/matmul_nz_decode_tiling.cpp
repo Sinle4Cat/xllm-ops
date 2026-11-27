@@ -123,9 +123,13 @@ ge::graphStatus tiling_func(gert::TilingContext* context) {
   }
   const int64_t n_panels = (n_dim + matmul_nz_decode::kFractal - 1) /
                            matmul_nz_decode::kFractal;
+  // NNOP base presents private-NZ tensors to GERT with a normalized 2D
+  // storage view. The public ACLNN wrapper validates the raw 4D allocation.
+  const bool weight_storage_ok =
+      has_shape(weight->GetStorageShape(), {k_dim, n_dim}) ||
+      has_shape(weight->GetStorageShape(), {n_panels, k_dim / 16, 16, 16});
   if (!has_shape(x->GetStorageShape(), {matmul_nz_decode::kM, k_dim}) ||
-      !has_shape(weight->GetStorageShape(),
-                 {n_panels, k_dim / 16, 16, 16}) ||
+      !weight_storage_ok ||
       !has_shape(y->GetOriginShape(), {matmul_nz_decode::kM, n_dim}) ||
       !has_shape(y->GetStorageShape(), {matmul_nz_decode::kM, n_dim})) {
     log_tensor("x", x, x_desc);
