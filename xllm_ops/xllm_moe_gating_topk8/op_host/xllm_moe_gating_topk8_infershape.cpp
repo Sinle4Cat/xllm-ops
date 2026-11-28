@@ -18,15 +18,26 @@
 namespace ops {
 static ge::graphStatus XllmMoeGatingTopk8InferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* xShape = context->GetInputShape(0);
-    if (xShape == nullptr) return ge::GRAPH_FAILED;
+    auto* outWShape = context->GetOutputShape(0);
+    auto* outIdxShape = context->GetOutputShape(1);
+    if (xShape == nullptr || outWShape == nullptr || outIdxShape == nullptr) return ge::GRAPH_FAILED;
+    if (xShape->GetDimNum() == 1U && xShape->GetDim(0) == -2) {
+        *outWShape = gert::Shape({-1, 8});
+        *outIdxShape = gert::Shape({-1, 8});
+        return ge::GRAPH_SUCCESS;
+    }
+    if (xShape->GetDimNum() != 2U) return ge::GRAPH_FAILED;
+    if (xShape->GetDim(1) >= 0 && xShape->GetDim(1) != 256) return ge::GRAPH_FAILED;
     int64_t T = xShape->GetDim(0);
-    *context->GetOutputShape(0) = gert::Shape({T, 8});
-    *context->GetOutputShape(1) = gert::Shape({T, 8});
+    *outWShape = gert::Shape({T, 8});
+    *outIdxShape = gert::Shape({T, 8});
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmMoeGatingTopk8InferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     context->SetOutputDataType(0, context->GetInputDataType(0));
     context->SetOutputDataType(1, ge::DT_INT32);
     return ge::GRAPH_SUCCESS;

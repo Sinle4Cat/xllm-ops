@@ -50,36 +50,6 @@ get_cann_toolkit_version() {
     return 1
 }
 
-# 如果指定了 OP_NAME_ARG，覆盖 CUSTOM_OPS_ARRAY 和 CUSTOM_OPS
-if [[ -n "${OP_NAME_ARG}" ]]; then
-    log "OP_NAME_ARG=${OP_NAME_ARG} specified, overriding default CUSTOM_OPS"
-    # 支持分号分隔的多个算子名
-    IFS=';' read -ra CUSTOM_OPS_ARRAY <<< "${OP_NAME_ARG}"
-    CUSTOM_OPS="${OP_NAME_ARG}"
-fi
-
-dump_selected_ops() {
-    local op_name
-    local op_dir
-    local kernel_cpp_count
-
-    log "resolved SOC_ARG=${SOC_ARG}"
-    log "resolved CUSTOM_OPS=${CUSTOM_OPS}"
-    log "custom op count=${#CUSTOM_OPS_ARRAY[@]}"
-    for op_name in "${CUSTOM_OPS_ARRAY[@]}"; do
-        op_dir=$(find_op_dir "${op_name}")
-        if [[ -z "${op_dir}" ]]; then
-            log "op ${op_name}: dir=<missing>"
-            continue
-        fi
-        kernel_cpp_count=0
-        if [[ -d "${op_dir}/op_kernel" ]]; then
-            kernel_cpp_count=$(find "${op_dir}/op_kernel" -maxdepth 1 -name '*.cpp' | wc -l | tr -d ' ')
-        fi
-        log "op ${op_name}: dir=${op_dir} cmake=$([[ -f "${op_dir}/CMakeLists.txt" ]] && echo yes || echo no) op_host_cmake=$([[ -f "${op_dir}/op_host/CMakeLists.txt" ]] && echo yes || echo no) op_kernel_cpp_count=${kernel_cpp_count}"
-    done
-}
-
 log "start: ROOT_DIR=${ROOT_DIR:-<unset>} SOC_VERSION=${SOC_VERSION:-<unset>} cwd=$(pwd)"
 log "env: ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-<unset>} ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-<unset>}"
 
@@ -95,23 +65,6 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
 elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
     log "matched SOC branch: ascend910b"
     # ASCEND910B (A2) series
-    # dependency: catlass, catccos, shmem
-    git config --global --add safe.directory "$ROOT_DIR"
-    CATLASS_PATH=${ROOT_DIR}/../third_party/catlass/include
-    CATCCOS_PATH=${ROOT_DIR}/../third_party/catccos/include
-    SHMEM_INC_PATH=${ROOT_DIR}/../third_party/shmem/include
-    if [[ ! -d "${CATLASS_PATH}" || ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
-        echo "dependency catlass/catccos/shmem is missing, try to fetch submodules..."
-        if ! git submodule update --init --recursive third_party/catlass third_party/catccos third_party/shmem; then
-            echo "fetch failed"
-            exit 1
-        fi
-    fi
-    ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
-    ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
-    ABSOLUTE_SHMEM_PATH=$(cd "${ROOT_DIR}/../third_party/shmem" && pwd)
-    export CPATH=${ABSOLUTE_CATLASS_PATH}:${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${ABSOLUTE_SHMEM_PATH}/src:${ABSOLUTE_SHMEM_PATH}/src/device:${CPATH}
-    log "catlass include=${ABSOLUTE_CATLASS_PATH}, catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem=${ABSOLUTE_SHMEM_PATH}"
 
     CUSTOM_OPS_ARRAY=(
         "sparse_flash_attention_lse"
@@ -201,24 +154,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
 elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     log "matched SOC branch: ascend910_93"
     # ASCEND910C (A3) series
-    # dependency: catlass, catccos, shmem
-    git config --global --add safe.directory "$ROOT_DIR"
-    CATLASS_PATH=${ROOT_DIR}/../third_party/catlass/include
-    CATCCOS_PATH=${ROOT_DIR}/../third_party/catccos/include
-    SHMEM_INC_PATH=${ROOT_DIR}/../third_party/shmem/include
-    if [[ ! -d "${CATLASS_PATH}" || ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
-        echo "dependency catlass/catccos/shmem is missing, try to fetch submodules..."
-        if ! git submodule update --init --recursive third_party/catlass third_party/catccos third_party/shmem; then
-            echo "fetch failed"
-            exit 1
-        fi
-    fi
-    ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
-    ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
-    ABSOLUTE_SHMEM_PATH=$(cd "${ROOT_DIR}/../third_party/shmem" && pwd)
-    export CPATH=${ABSOLUTE_CATLASS_PATH}:${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${ABSOLUTE_SHMEM_PATH}/src:${ABSOLUTE_SHMEM_PATH}/src/device:${CPATH}
-    log "catlass include=${ABSOLUTE_CATLASS_PATH}, catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem=${ABSOLUTE_SHMEM_PATH}"
-    
+
     CUSTOM_OPS_ARRAY=(
         "sparse_flash_attention_lse"
         "moe_init_routing_custom"
@@ -327,23 +263,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
 elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     log "matched SOC branch: ascend950"
     # ASCEND950 (A5) series, real compile arch: ascend910_95
-    # dependency: catlass, catccos, shmem
-    git config --global --add safe.directory "$ROOT_DIR"
-    CATLASS_PATH=${ROOT_DIR}/../third_party/catlass/include
-    CATCCOS_PATH=${ROOT_DIR}/../third_party/catccos/include
-    SHMEM_INC_PATH=${ROOT_DIR}/../third_party/shmem/include
-    if [[ ! -d "${CATLASS_PATH}" || ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
-        echo "dependency catlass/catccos/shmem is missing, try to fetch submodules..."
-        if ! git submodule update --init --recursive third_party/catlass third_party/catccos third_party/shmem; then
-            echo "fetch failed"
-            exit 1
-        fi
-    fi
-    ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
-    ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
-    ABSOLUTE_SHMEM_PATH=$(cd "${ROOT_DIR}/../third_party/shmem" && pwd)
-    export CPATH=${ABSOLUTE_CATLASS_PATH}:${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${ABSOLUTE_SHMEM_PATH}/src:${ABSOLUTE_SHMEM_PATH}/src/device:${CPATH}
-    log "catlass include=${ABSOLUTE_CATLASS_PATH}, catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem=${ABSOLUTE_SHMEM_PATH}"
 
     CUSTOM_OPS_ARRAY=(
         "ada_rms_norm"
@@ -415,12 +334,78 @@ else
     exit 0
 fi
 
-# 如果指定了 OP_NAME_ARG，覆盖 CUSTOM_OPS_ARRAY 和 CUSTOM_OPS
+dump_selected_ops() {
+    local op_name
+    local op_dir
+    local kernel_cpp_count
+
+    log "resolved SOC_ARG=${SOC_ARG}"
+    log "resolved CUSTOM_OPS=${CUSTOM_OPS}"
+    log "custom op count=${#CUSTOM_OPS_ARRAY[@]}"
+    for op_name in "${CUSTOM_OPS_ARRAY[@]}"; do
+        op_dir=$(find_op_dir "${op_name}")
+        if [[ -z "${op_dir}" ]]; then
+            log "op ${op_name}: dir=<missing>"
+            continue
+        fi
+        kernel_cpp_count=0
+        if [[ -d "${op_dir}/op_kernel" ]]; then
+            kernel_cpp_count=$(find "${op_dir}/op_kernel" -maxdepth 1 -name '*.cpp' | wc -l | tr -d ' ')
+        fi
+        log "op ${op_name}: dir=${op_dir} cmake=$([[ -f "${op_dir}/CMakeLists.txt" ]] && echo yes || echo no) op_host_cmake=$([[ -f "${op_dir}/op_host/CMakeLists.txt" ]] && echo yes || echo no) op_kernel_cpp_count=${kernel_cpp_count}"
+    done
+}
+
+# 如果指定了 OP_NAME_ARG，覆盖 CUSTOM_OPS_ARRAY 和 CUSTOM_OPS（必须在依赖检查前生效）
 if [[ -n "${OP_NAME_ARG}" ]]; then
     log "OP_NAME_ARG=${OP_NAME_ARG} specified, overriding default CUSTOM_OPS"
     # 支持分号分隔的多个算子名
     IFS=';' read -ra CUSTOM_OPS_ARRAY <<< "${OP_NAME_ARG}"
     CUSTOM_OPS="${OP_NAME_ARG}"
+fi
+
+# 按最终选中的算子集合按需检查并初始化三方子模块（始终基于仓根 REPO_ROOT 执行 git -C）
+if [[ "${SOC_ARG}" != "ascend310p" ]]; then
+    REPO_ROOT=$(cd "${ROOT_DIR}/.." && pwd)
+    git config --global --add safe.directory "${REPO_ROOT}" 2>/dev/null || true
+
+    need_p2p_comm="false"
+    for _sel_op in "${CUSTOM_OPS_ARRAY[@]}"; do
+        if [[ "${_sel_op}" == "xllm_p2p_allgather_dim1" || "${_sel_op}" == "xllm_p2p_allreduce_add_rms_norm" ]]; then
+            need_p2p_comm="true"
+            break
+        fi
+    done
+
+    CATLASS_PATH="${REPO_ROOT}/third_party/catlass/include"
+    if [[ ! -d "${CATLASS_PATH}" ]]; then
+        log "dependency catlass is missing, trying to fetch submodule from ${REPO_ROOT}..."
+        if ! git -C "${REPO_ROOT}" submodule update --init -- third_party/catlass; then
+            echo "ERROR: failed to fetch third_party/catlass" >&2
+            exit 1
+        fi
+    fi
+    ABSOLUTE_CATLASS_PATH=$(cd "${CATLASS_PATH}" && pwd)
+    export CPATH="${ABSOLUTE_CATLASS_PATH}${CPATH:+:${CPATH}}"
+    log "catlass include=${ABSOLUTE_CATLASS_PATH}"
+
+    if [[ "${need_p2p_comm}" == "true" ]]; then
+        CATCCOS_PATH="${REPO_ROOT}/third_party/catccos/include"
+        SHMEM_INC_PATH="${REPO_ROOT}/third_party/shmem/include"
+        if [[ ! -d "${CATCCOS_PATH}" || ! -d "${SHMEM_INC_PATH}" ]]; then
+            log "dependency catccos/shmem is missing for P2P ops, trying to fetch submodules from ${REPO_ROOT}..."
+            if ! git -C "${REPO_ROOT}" submodule update --init -- third_party/catccos third_party/shmem; then
+                echo "ERROR: failed to fetch third_party/catccos or third_party/shmem" >&2
+                exit 1
+            fi
+        fi
+        ABSOLUTE_CATCCOS_PATH=$(cd "${CATCCOS_PATH}" && pwd)
+        ABSOLUTE_SHMEM_PATH=$(cd "${REPO_ROOT}/third_party/shmem" && pwd)
+        export CPATH="${ABSOLUTE_CATCCOS_PATH}:${ABSOLUTE_SHMEM_PATH}/include:${CPATH}"
+        log "catccos include=${ABSOLUTE_CATCCOS_PATH}, shmem include=${ABSOLUTE_SHMEM_PATH}/include"
+    else
+        log "selected ops do not require CATCCOS/ACLSHMEM; skipping catccos/shmem dependency check"
+    fi
 fi
 
 dump_selected_ops

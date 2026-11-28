@@ -16,6 +16,8 @@
 #include "../op_kernel/xllm_split_qkvzba_tiling.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#include <cstdio>
+#include <limits>
 
 namespace optiling {
 static ge::graphStatus XllmSplitQkvzbaTilingFunc(gert::TilingContext* context)
@@ -24,6 +26,13 @@ static ge::graphStatus XllmSplitQkvzbaTilingFunc(gert::TilingContext* context)
     const auto* inShape = context->GetInputShape(0);
     if (inShape == nullptr) return ge::GRAPH_FAILED;
     const auto& st = inShape->GetStorageShape();
+    if (st.GetDimNum() != 2U || st.GetDim(0) < 0 ||
+        st.GetDim(0) > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+        st.GetDim(1) < 6176 ||
+        st.GetDim(1) > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        std::fprintf(stderr, "[XllmSplitQkvzba] invalid input shape: expected [T>=0, strideCols>=6176]\n");
+        return ge::GRAPH_FAILED;
+    }
     uint32_t T = static_cast<uint32_t>(st.GetDim(0));
     uint32_t strideCols = static_cast<uint32_t>(st.GetDim(1));
 

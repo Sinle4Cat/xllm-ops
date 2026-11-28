@@ -538,7 +538,9 @@ private:
         if (taskCnt == 0U) return;
 
         const uint32_t mAlign = (M_ + 15U) & ~15U;
-        DataCopy(uProbBf_, wgtGm_, mAlign);
+        DataCopyExtParams wgtCp(1U, M_ * sizeof(bfloat16_t), 0U, 0U, 0U);
+        DataCopyPadExtParams<bfloat16_t> wgtPad(true, 0U, static_cast<uint8_t>(mAlign - M_), static_cast<bfloat16_t>(0));
+        DataCopyPad(uProbBf_, wgtGm_, wgtCp, wgtPad);
         SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
         Cast(uProbF_, uProbBf_, RoundMode::CAST_NONE, mAlign);
         PipeBarrier<PIPE_V>();
@@ -754,9 +756,14 @@ private:
         for (uint32_t idx = 0; idx < M_; ++idx) {
             int32_t e = idsGm_.GetValue(idx);
             if (e >= epStart_ && e < epEnd_) {
-                uint16_t le = static_cast<uint16_t>(e - epStart_);
-                localIds[idx] = le;
-                counts[le] = static_cast<uint16_t>(counts[le] + 1U);
+                uint32_t le32 = static_cast<uint32_t>(e - epStart_);
+                if (le32 < kNumExpertsEp2) {
+                    uint16_t le = static_cast<uint16_t>(le32);
+                    localIds[idx] = le;
+                    counts[le] = static_cast<uint16_t>(counts[le] + 1U);
+                } else {
+                    localIds[idx] = 0xFFFFU;
+                }
             } else {
                 localIds[idx] = 0xFFFFU;
             }
@@ -1527,7 +1534,9 @@ private:
         if (taskCnt == 0U) return;
 
         const uint32_t mAlign = (M_ + 15U) & ~15U;
-        DataCopy(uProbBf_, wgtGm_, mAlign);
+        DataCopyExtParams wgtCp(1U, M_ * sizeof(bfloat16_t), 0U, 0U, 0U);
+        DataCopyPadExtParams<bfloat16_t> wgtPad(true, 0U, static_cast<uint8_t>(mAlign - M_), static_cast<bfloat16_t>(0));
+        DataCopyPad(uProbBf_, wgtGm_, wgtCp, wgtPad);
         SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
         Cast(uProbF_, uProbBf_, RoundMode::CAST_NONE, mAlign);
         PipeBarrier<PIPE_V>();

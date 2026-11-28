@@ -21,7 +21,7 @@ struct CascadeFlashDecodeTilingData {
     uint32_t s1KvSplits;    // numAic / s1QGroups (24, 12, or 6)
     uint32_t hasGate;       // 1 if optional gate tensor [B, 8, 256] BF16 is provided
     float    scale;         // Attention scale (1 / sqrt(256) = 0.0625f)
-    uint32_t pad0;          // Explicit 8B alignment padding (18 * 4 = 72 bytes)
+    uint32_t numKvBlocks;   // Physical KV cache block capacity (k_cache.shape[0]), preserves 8B alignment
     uint64_t offOPart;      // [nSplits, mPad, 256] FP32
     uint64_t offMPart;      // [nSplits, mSlotStride] FP32
     uint64_t offLPart;      // [nSplits, mSlotStride] FP32

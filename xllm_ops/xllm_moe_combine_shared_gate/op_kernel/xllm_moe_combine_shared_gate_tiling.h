@@ -9,6 +9,7 @@ struct XllmMoeCombineSharedGateTilingData {
     uint32_t hasSharedGate;
     uint32_t chunksH;
     uint32_t blockDim;
+    uint32_t g2Rows;
 };
 
 #endif

@@ -73,6 +73,9 @@ public:
     CATLASS_DEVICE
     bool Init(Params const& params)
     {
+        if (params.localBase == nullptr || params.peerBase == nullptr || params.rankIdx >= 2U) {
+            return false;
+        }
         localBase_ = params.localBase;
         peerBase_  = params.peerBase;
         rankIdx_   = params.rankIdx;
@@ -170,10 +173,17 @@ public:
         peerCount_ = rankSize_ - 1U;
 
         if (peerCount_ == 1U) {
-            // TP2 register-only fast path: zero stack array access
+            // TP2 register-only fast path: zero stack array access on hot path,
+            // while also populating slot-0 entries so generic getters stay valid.
             fastPeer0Rank_ = 1U - rankIdx_;
             fastPeer0Base_ = reinterpret_cast<GM_ADDR>(
                 shmemComm_.GetPeerMem(static_cast<int32_t>(fastPeer0Rank_)));
+            if (fastPeer0Base_ == nullptr) {
+                return false;
+            }
+            peerRanks_[0]      = fastPeer0Rank_;
+            recvSlotOnPeer_[0] = 0U;
+            peerBases_[0]      = fastPeer0Base_;
         } else {
             // TP4 / TP8 multi-rank resolution (resolved once per kernel)
             uint32_t slot = 0U;
@@ -181,10 +191,14 @@ public:
                 if (r == rankIdx_) {
                     continue;
                 }
+                GM_ADDR peerPtr =
+                    reinterpret_cast<GM_ADDR>(shmemComm_.GetPeerMem(static_cast<int32_t>(r)));
+                if (peerPtr == nullptr) {
+                    return false;
+                }
                 peerRanks_[slot]      = r;
                 recvSlotOnPeer_[slot] = (rankIdx_ < r) ? rankIdx_ : (rankIdx_ - 1U);
-                peerBases_[slot] =
-                    reinterpret_cast<GM_ADDR>(shmemComm_.GetPeerMem(static_cast<int32_t>(r)));
+                peerBases_[slot]      = peerPtr;
                 ++slot;
             }
             fastPeer0Rank_ = peerRanks_[0];

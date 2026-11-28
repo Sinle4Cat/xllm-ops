@@ -18,29 +18,48 @@
 namespace ops {
 static ge::graphStatus XllmP2pAllgatherDim1InferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* xShape = context->GetInputShape(0);
-    if (xShape == nullptr || xShape->GetDimNum() != 2) return ge::GRAPH_FAILED;
+    auto* outShape = context->GetOutputShape(0);
+    if (xShape == nullptr || outShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (xShape->GetDimNum() == 1U && xShape->GetDim(0) == -2) {
+        *outShape = *xShape;
+        return ge::GRAPH_SUCCESS;
+    }
+    if (xShape->GetDimNum() != 2U) {
+        return ge::GRAPH_FAILED;
+    }
     int64_t worldSize = 2;
     const auto* attrs = context->GetAttrs();
     if (attrs != nullptr) {
         const int64_t* pRank = attrs->GetAttrPointer<int64_t>(0);
         // Backward-compatible ABI:
-        //   rank >= 0 -> 2-rank mode (worldSize = 2)
-        //   rank <  0 -> ACLSHMEM multi-rank mode (worldSize = -rank in [2..8])
-        if (pRank != nullptr && *pRank < 0) {
-            worldSize = -(*pRank);
-            if (worldSize < 2 || worldSize > 8) return ge::GRAPH_FAILED;
+        //   rank in {0, 1}   -> 2-rank mode (worldSize = 2)
+        //   rank in [-8, -2] -> ACLSHMEM multi-rank mode (worldSize = -rank)
+        if (pRank != nullptr) {
+            const int64_t r = *pRank;
+            if (r < 0) {
+                if (r < -8 || r > -2) return ge::GRAPH_FAILED;
+                worldSize = -r;
+            } else if (r > 1) {
+                return ge::GRAPH_FAILED;
+            }
         }
     }
 
-    auto* outShape = context->GetOutputShape(0);
+    const int64_t dim0 = xShape->GetDim(0);
+    const int64_t dim1 = xShape->GetDim(1);
+    if (dim1 >= 0 && dim1 > (8388608LL)) return ge::GRAPH_FAILED;
     outShape->SetDimNum(2);
-    outShape->SetDim(0, xShape->GetDim(0));
-    outShape->SetDim(1, xShape->GetDim(1) * worldSize);
+    outShape->SetDim(0, dim0);
+    outShape->SetDim(1, (dim1 < 0) ? dim1 : (dim1 * worldSize));
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmP2pAllgatherDim1InferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     context->SetOutputDataType(0, context->GetInputDataType(0));
     return ge::GRAPH_SUCCESS;
 }

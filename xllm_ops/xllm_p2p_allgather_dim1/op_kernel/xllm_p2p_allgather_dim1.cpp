@@ -39,7 +39,8 @@ extern "C" __global__ __aicore__ void xllm_p2p_allgather_dim1(
             typename CommAdapter::Params(local_ipc, peer_ipc, td.rank),
             td.numRows,
             td.rowCols,
-            td.numCores};
+            td.numCores,
+            td.expectedWorldSize};
         Kernel kernel;
         kernel(params);
     } else if (TILING_KEY_IS(2)) {
@@ -54,7 +55,8 @@ extern "C" __global__ __aicore__ void xllm_p2p_allgather_dim1(
             typename CommAdapter::Params(local_ipc),
             td.numRows,
             td.rowCols,
-            td.numCores};
+            td.numCores,
+            td.expectedWorldSize};
         Kernel kernel;
         kernel(params);
     }

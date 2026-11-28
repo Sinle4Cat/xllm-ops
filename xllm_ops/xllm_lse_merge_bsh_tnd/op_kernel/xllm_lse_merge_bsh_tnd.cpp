@@ -155,7 +155,11 @@ extern "C" __global__ __aicore__ void xllm_lse_merge_bsh_tnd(
         Cast(fO2, o2Buf[s], RoundMode::CAST_NONE, el);
         WaitFlag<HardEvent::S_V>(0);
 
+        // Clamp mv >= -FLT_MAX and denominator >= 1e-30f so dual-empty (-inf, -inf)
+        // produces 0.0f without NaN while leaving EVERY finite FP32 LSE (including -3e38) bit-identical.
         Max(mv, l1v, l2Buf[s], nHeads);
+        PipeBarrier<PIPE_V>();
+        Maxs(mv, mv, -3.4028234663852886e+38f, nHeads);
         PipeBarrier<PIPE_V>();
         Sub(w1v, l1v, mv, nHeads);
         Sub(w2v, l2Buf[s], mv, nHeads);
@@ -165,6 +169,8 @@ extern "C" __global__ __aicore__ void xllm_lse_merge_bsh_tnd(
         Exp(w2v, w2v, nHeads);
         PipeBarrier<PIPE_V>();
         Add(mv, w1v, w2v, nHeads);
+        PipeBarrier<PIPE_V>();
+        Maxs(mv, mv, 1e-30f, nHeads);
         PipeBarrier<PIPE_V>();
         Div(w1v, w1v, mv, nHeads);
         Div(w2v, w2v, mv, nHeads);

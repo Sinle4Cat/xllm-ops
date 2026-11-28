@@ -106,21 +106,47 @@ struct TileCrossRankSignal {
     }
 
     CATLASS_DEVICE
-    void WaitUntilGe(
+    static int64_t NextGen(int64_t prevGen)
+    {
+        return static_cast<int64_t>(static_cast<uint64_t>(prevGen) + 1ULL);
+    }
+
+    CATLASS_DEVICE
+    bool WaitUntilGe(
         AscendC::GlobalTensor<int64_t> const& localFlagsGm,
         uint64_t flagOffsetI64,
         AscendC::LocalTensor<int64_t>& ubPoll,
         int64_t targetGen,
         int32_t maxSpins) const
     {
+        const uint64_t targetU = static_cast<uint64_t>(targetGen);
         for (int32_t spin = 0; spin < maxSpins; ++spin) {
             AscendC::DataCopy(ubPoll, localFlagsGm[flagOffsetI64], kFlagUnitI64);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(1);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(1);
-            if (ubPoll.GetValue(0) >= targetGen) {
-                break;
+            const uint64_t obsU = static_cast<uint64_t>(ubPoll.GetValue(0));
+            if (static_cast<int64_t>(obsU - targetU) >= 0LL) {
+                return true;
             }
         }
+        return false;
+    }
+
+    CATLASS_DEVICE
+    void RecordError(
+        AscendC::GlobalTensor<int64_t> const& localGenGm,
+        uint64_t genOffsetI64,
+        AscendC::LocalTensor<int64_t>& ubFlag,
+        int64_t errCode) const
+    {
+        // Strictly sticky (first-error-wins): preserve any existing non-zero error code until caller clears it.
+        if (ubFlag.GetValue(1) == 0LL) {
+            ubFlag.SetValue(1, errCode);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(1);
+        AscendC::DataCopy(localGenGm[genOffsetI64], ubFlag, kFlagUnitI64);
+        AscendC::PipeBarrier<PIPE_ALL>();
     }
 };
 

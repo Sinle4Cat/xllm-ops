@@ -18,14 +18,27 @@
 namespace ops {
 static ge::graphStatus XllmGammaAddRmsNormInferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* xShape = context->GetInputShape(0);
-    if (xShape == nullptr) return ge::GRAPH_FAILED;
-    *context->GetOutputShape(0) = *xShape;
-    *context->GetOutputShape(1) = *xShape;
+    auto* yOut = context->GetOutputShape(0);
+    auto* rOut = context->GetOutputShape(1);
+    if (xShape == nullptr || yOut == nullptr || rOut == nullptr || xShape->GetDimNum() < 1U) {
+        return ge::GRAPH_FAILED;
+    }
+    if (xShape->GetDimNum() == 1U && xShape->GetDim(0) == -2) {
+        *yOut = *xShape;
+        *rOut = *xShape;
+        return ge::GRAPH_SUCCESS;
+    }
+    const int64_t lastDim = xShape->GetDim(xShape->GetDimNum() - 1U);
+    if (lastDim >= 0 && lastDim != 2048) return ge::GRAPH_FAILED;
+    *yOut = *xShape;
+    *rOut = *xShape;
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmGammaAddRmsNormInferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     auto dt = context->GetInputDataType(0);
     context->SetOutputDataType(0, dt);
     context->SetOutputDataType(1, dt);

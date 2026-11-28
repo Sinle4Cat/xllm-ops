@@ -18,9 +18,27 @@
 namespace ops {
 static ge::graphStatus CascadeFlashDecodeInferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     const gert::Shape* qShape = context->GetInputShape(0);
     gert::Shape* outShape = context->GetOutputShape(0);
     if (qShape == nullptr || outShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (qShape->GetDimNum() == 1U && qShape->GetDim(0) == -2) {
+        *outShape = *qShape;
+        return ge::GRAPH_SUCCESS;
+    }
+    if (qShape->GetDimNum() != 3U) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t d0 = qShape->GetDim(0);
+    const int64_t d1 = qShape->GetDim(1);
+    const int64_t d2 = qShape->GetDim(2);
+    if ((d0 >= 0 && (d0 == 0 || d0 > 64)) ||
+        (d1 >= 0 && d1 != 8) ||
+        (d2 >= 0 && d2 != 256)) {
         return ge::GRAPH_FAILED;
     }
     *outShape = *qShape;
@@ -28,6 +46,9 @@ static ge::graphStatus CascadeFlashDecodeInferShape(gert::InferShapeContext* con
 }
 static ge::graphStatus CascadeFlashDecodeInferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     context->SetOutputDataType(0, context->GetInputDataType(0));
     return ge::GRAPH_SUCCESS;
 }

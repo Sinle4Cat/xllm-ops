@@ -468,8 +468,18 @@ if (BUILD_OPS_RTY_KERNEL)
         endif ()
     endif ()
 
+    set(_OPBUILD_DEFAULT_INI_BYPRODUCTS)
+    set(_OPBUILD_INNER_INI_BYPRODUCTS)
+    set(_OPBUILD_EXC_INI_BYPRODUCTS)
+    foreach (_cu ${ASCEND_COMPUTE_UNIT})
+        list(APPEND _OPBUILD_DEFAULT_INI_BYPRODUCTS ${base_aclnn_binary_dir}/aic-${_cu}-ops-info.ini)
+        list(APPEND _OPBUILD_INNER_INI_BYPRODUCTS ${base_aclnn_binary_dir}/inner/aic-${_cu}-ops-info.ini)
+        list(APPEND _OPBUILD_EXC_INI_BYPRODUCTS ${base_aclnn_binary_dir}/exc/aic-${_cu}-ops-info.ini)
+    endforeach ()
+
     if (generate_aclnn_srcs)
         add_custom_command(OUTPUT ${generate_aclnn_srcs} ${generate_aclnn_headers}
+                BYPRODUCTS ${_OPBUILD_DEFAULT_INI_BYPRODUCTS}
                 COMMAND mkdir -p ${base_aclnn_binary_dir}
                 COMMAND OPS_PROTO_SEPARATE=1
                 OPS_ACLNN_GEN=1
@@ -477,6 +487,7 @@ if (BUILD_OPS_RTY_KERNEL)
                 ${OP_BUILD_TOOL}
                 $<TARGET_FILE:op_host_aclnn>
                 ${base_aclnn_binary_dir}
+                DEPENDS op_host_aclnn
         )
     endif ()
 
@@ -486,6 +497,7 @@ if (BUILD_OPS_RTY_KERNEL)
 
     if (generate_aclnn_inner_srcs)
         add_custom_command(OUTPUT ${generate_aclnn_inner_srcs}
+                BYPRODUCTS ${_OPBUILD_INNER_INI_BYPRODUCTS}
                 COMMAND mkdir -p ${base_aclnn_binary_dir}/inner
                 COMMAND OPS_PROTO_SEPARATE=1
                 OPS_ACLNN_GEN=1
@@ -493,6 +505,7 @@ if (BUILD_OPS_RTY_KERNEL)
                 ${OP_BUILD_TOOL}
                 $<TARGET_FILE:op_host_aclnnInner>
                 ${base_aclnn_binary_dir}/inner
+                DEPENDS op_host_aclnnInner
         )
     endif ()
 
@@ -502,6 +515,7 @@ if (BUILD_OPS_RTY_KERNEL)
 
     if (generate_exclude_proto_srcs)
         add_custom_command(OUTPUT ${generate_exclude_proto_srcs}
+                BYPRODUCTS ${_OPBUILD_EXC_INI_BYPRODUCTS}
                 COMMAND mkdir -p ${base_aclnn_binary_dir}/exc
                 COMMAND OPS_PROTO_SEPARATE=1
                 OPS_ACLNN_GEN=0
@@ -509,6 +523,7 @@ if (BUILD_OPS_RTY_KERNEL)
                 ${OP_BUILD_TOOL}
                 $<TARGET_FILE:op_host_aclnnExc>
                 ${base_aclnn_binary_dir}/exc
+                DEPENDS op_host_aclnnExc
         )
     endif ()
 

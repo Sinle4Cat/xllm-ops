@@ -18,13 +18,27 @@
 namespace ops {
 static ge::graphStatus XllmFusedMoeDecodeInferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* hShape = context->GetInputShape(0);
-    if (hShape == nullptr) return ge::GRAPH_FAILED;
-    *context->GetOutputShape(0) = *hShape;
+    auto* outShape = context->GetOutputShape(0);
+    if (hShape == nullptr || outShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (hShape->GetDimNum() == 1U && hShape->GetDim(0) == -2) {
+        *outShape = *hShape;
+        return ge::GRAPH_SUCCESS;
+    }
+    if (hShape->GetDimNum() != 2U) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t dim1 = hShape->GetDim(1);
+    if (dim1 >= 0 && dim1 != 2048) return ge::GRAPH_FAILED;
+    *outShape = *hShape;
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmFusedMoeDecodeInferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     context->SetOutputDataType(0, context->GetInputDataType(0));
     return ge::GRAPH_SUCCESS;
 }

@@ -16,6 +16,8 @@
 #include "../op_kernel/xllm_split_ba_tiling.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#include <cstdio>
+#include <limits>
 
 namespace optiling {
 static ge::graphStatus XllmSplitBaTilingFunc(gert::TilingContext* context)
@@ -23,7 +25,14 @@ static ge::graphStatus XllmSplitBaTilingFunc(gert::TilingContext* context)
     if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* inShape = context->GetInputShape(0);
     if (inShape == nullptr) return ge::GRAPH_FAILED;
-    uint32_t T = static_cast<uint32_t>(inShape->GetStorageShape().GetDim(0));
+    const auto& st = inShape->GetStorageShape();
+    if (st.GetDimNum() != 2U || st.GetDim(0) < 0 ||
+        st.GetDim(0) > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+        st.GetDim(1) != 32) {
+        std::fprintf(stderr, "[XllmSplitBa] invalid input shape: expected [T>=0, 32]\n");
+        return ge::GRAPH_FAILED;
+    }
+    uint32_t T = static_cast<uint32_t>(st.GetDim(0));
 
     auto plat = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t maxAiv = plat.GetCoreNumAiv();

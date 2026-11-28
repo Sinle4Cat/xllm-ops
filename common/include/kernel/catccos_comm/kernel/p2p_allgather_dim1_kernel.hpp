@@ -64,6 +64,9 @@ public:
         static_cast<uint64_t>(kMaxFlagCores) * TileSignal::kFlagStrideI64; // 1024 i64 (8 KiB)
     static constexpr uint32_t kTileElems        = kTileElems_;
     static constexpr int32_t  kMaxSpins         = 40000000;
+    static constexpr int64_t  kErrCommInit      = 1LL;
+    static constexpr int64_t  kErrWorldMismatch = 2LL;
+    static constexpr int64_t  kErrWaitTimeout   = 3LL;
 
     struct Params {
         GM_ADDR x;
@@ -73,6 +76,7 @@ public:
         uint32_t numRows;
         uint32_t rowCols;
         uint32_t numCores;
+        uint32_t expectedWorldSize;
     };
 
     CATLASS_DEVICE
@@ -128,10 +132,12 @@ public:
         const bool commOk = comm.Init(params.commParams);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        if (!commOk) {
+        if (!commOk || comm.GetRankSize() != params.expectedWorldSize) {
             if (firstN > 0U) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
             }
+            tileSignal_.RecordError(
+                genGm, flagOff, ubFlag, commOk ? kErrWorldMismatch : kErrCommInit);
             return;
         }
 
@@ -144,8 +150,9 @@ public:
         AscendC::GlobalTensor<int64_t> locF;
         locF.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(localBase + flagRegionByteOff));
 
-        const int64_t  gen  = ubFlag.GetValue(0) + 1LL;
-        const uint64_t slot = static_cast<uint64_t>(gen & static_cast<int64_t>(kRingSlots - 1U));
+        const int64_t  gen  = TileSignal::NextGen(ubFlag.GetValue(0));
+        const uint64_t slot = static_cast<uint64_t>(gen) & static_cast<uint64_t>(kRingSlots - 1U);
+        // Preserve sticky error status in ubFlag[1] across queued launches; caller clears explicitly.
         ubFlag.SetValue(0, gen);
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
@@ -158,11 +165,19 @@ public:
                 peerF.SetGlobalBuffer(
                     reinterpret_cast<__gm__ int64_t*>(comm.GetFastPeer0Mem() + kRingBytesPerPeer));
                 tileSignal_.Publish(peerF, flagOff, ubFlag);
+                if (!tileSignal_.WaitUntilGe(locF, flagOff, ubPoll, gen, kMaxSpins)) {
+                    tileSignal_.RecordError(genGm, flagOff, ubFlag, kErrWaitTimeout);
+                    return;
+                }
             } else if (peerCount == 1U) {
                 AscendC::GlobalTensor<int64_t> peerF;
                 peerF.SetGlobalBuffer(
                     reinterpret_cast<__gm__ int64_t*>(comm.GetFastPeer0Mem() + kRingBytesPerPeer));
                 tileSignal_.Publish(peerF, flagOff, ubFlag);
+                if (!tileSignal_.WaitUntilGe(locF, flagOff, ubPoll, gen, kMaxSpins)) {
+                    tileSignal_.RecordError(genGm, flagOff, ubFlag, kErrWaitTimeout);
+                    return;
+                }
             } else {
                 for (uint32_t p = 0U; p < peerCount; ++p) {
                     const uint64_t dstSlot = static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
@@ -170,6 +185,13 @@ public:
                     peerF.SetGlobalBuffer(
                         reinterpret_cast<__gm__ int64_t*>(comm.GetPeerMemBySlot(p) + flagRegionByteOff));
                     tileSignal_.Publish(peerF, dstSlot * kFlagI64PerPeer + flagOff, ubFlag);
+                }
+                for (uint32_t p = 0U; p < peerCount; ++p) {
+                    const uint64_t p64 = static_cast<uint64_t>(p);
+                    if (!tileSignal_.WaitUntilGe(locF, p64 * kFlagI64PerPeer + flagOff, ubPoll, gen, kMaxSpins)) {
+                        tileSignal_.RecordError(genGm, flagOff, ubFlag, kErrWaitTimeout);
+                        return;
+                    }
                 }
             }
             AscendC::PipeBarrier<PIPE_ALL>();
@@ -197,7 +219,10 @@ public:
 
             blockScatter_(inGm, myOff, outGm, myOff, myElems, C, outRowStr, myColOff, ub);
 
-            tileSignal_.WaitUntilGe(locF, flagOff, ubPoll, gen, kMaxSpins);
+            if (!tileSignal_.WaitUntilGe(locF, flagOff, ubPoll, gen, kMaxSpins)) {
+                tileSignal_.RecordError(genGm, flagOff, ubFlag, kErrWaitTimeout);
+                return;
+            }
 
             const uint64_t peerColOff = (1ULL - myRank) * C;
             blockScatter_(locR, ringBase, outGm, myOff, myElems, C, outRowStr, peerColOff, ub);
@@ -215,7 +240,10 @@ public:
 
                 blockScatter_(inGm, myOff, outGm, myOff, myElems, C, outRowStr, myColOff, ub);
 
-                tileSignal_.WaitUntilGe(locF, flagOff, ubPoll, gen, kMaxSpins);
+                if (!tileSignal_.WaitUntilGe(locF, flagOff, ubPoll, gen, kMaxSpins)) {
+                    tileSignal_.RecordError(genGm, flagOff, ubFlag, kErrWaitTimeout);
+                    return;
+                }
 
                 const uint64_t peerColOff = static_cast<uint64_t>(comm.GetFastPeer0Rank()) * C;
                 blockScatter_(locR, ringBase, outGm, myOff, myElems, C, outRowStr, peerColOff, ub);
@@ -244,7 +272,11 @@ public:
 
                 for (uint32_t p = 0U; p < peerCount; ++p) {
                     const uint64_t p64 = static_cast<uint64_t>(p);
-                    tileSignal_.WaitUntilGe(locF, p64 * kFlagI64PerPeer + flagOff, ubPoll, gen, kMaxSpins);
+                    if (!tileSignal_.WaitUntilGe(
+                            locF, p64 * kFlagI64PerPeer + flagOff, ubPoll, gen, kMaxSpins)) {
+                        tileSignal_.RecordError(genGm, flagOff, ubFlag, kErrWaitTimeout);
+                        return;
+                    }
                     const uint64_t peerColOff = static_cast<uint64_t>(comm.GetPeerRank(p)) * C;
                     blockScatter_(
                         locR, p64 * kRingElemsPerPeer + ringBase, outGm, myOff, myElems, C, outRowStr,

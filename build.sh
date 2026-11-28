@@ -59,6 +59,7 @@ parse_args() {
     BUILD_TRANSFORMER="true"
     INSTALL_TRANSFORMER="true"
     BUILD_SHMEM="true"
+    EXPLICIT_BUILD_SHMEM="false"
     INSTALL_SHMEM="true"
     BUILD_FLASH="true"
     INSTALL_FLASH="true"
@@ -83,6 +84,7 @@ parse_args() {
                 ;;
             --build-shmem)
                 BUILD_SHMEM="true"
+                EXPLICIT_BUILD_SHMEM="true"
                 ;;
             --no-build-shmem)
                 BUILD_SHMEM="false"
@@ -312,6 +314,47 @@ build_ops_transformer() {
 }
 
 # ============================================================================
+# 判断本次构建是否实际需要编译/安装 ACLSHMEM
+# ============================================================================
+will_install_aclshmem() {
+    if [[ "${BUILD_SHMEM}" != "true" || "${INSTALL_SHMEM}" != "true" ]]; then
+        return 1
+    fi
+    if [[ ! -f "${BASE_DIR}/build_shmem.sh" ]]; then
+        return 1
+    fi
+    if [[ -n "${OP_NAME}" && "${EXPLICIT_BUILD_SHMEM}" != "true" ]]; then
+        local need_shmem="false"
+        local -a sel_ops=()
+        IFS=';' read -ra sel_ops <<< "${OP_NAME}"
+        local op_item
+        for op_item in "${sel_ops[@]}"; do
+            if [[ "${op_item}" == "xllm_p2p_allgather_dim1" || "${op_item}" == "xllm_p2p_allreduce_add_rms_norm" ]]; then
+                need_shmem="true"
+                break
+            fi
+        done
+        if [[ "${need_shmem}" != "true" ]]; then
+            return 1
+        fi
+    fi
+    if [[ ${#SOC_VERSION_LIST[@]} -gt 0 ]]; then
+        local has_non_310="false"
+        local soc_ver
+        for soc_ver in "${SOC_VERSION_LIST[@]}"; do
+            if [[ -n "${soc_ver}" && ! "${soc_ver}" =~ ^ascend310 ]]; then
+                has_non_310="true"
+                break
+            fi
+        done
+        if [[ "${has_non_310}" != "true" ]]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# ============================================================================
 # 安装构建产物
 # ============================================================================
 install_artifacts() {
@@ -324,13 +367,30 @@ install_artifacts() {
     cd "$OUTPUT_DIR"
     local OPP_INSTALL_PATH="${ASCEND_HOME_PATH}/opp"
     local VENDOR_PATH="${OPP_INSTALL_PATH}/vendors/custom_xllm_math"
+    local SHMEM_BACKUP_DIR=""
     if [ -d "${VENDOR_PATH}" ]; then
+        if { [ -e "${VENDOR_PATH}/shmem" ] || [ -L "${VENDOR_PATH}/shmem" ]; } && ! will_install_aclshmem; then
+            SHMEM_BACKUP_DIR="$(mktemp -d)"
+            echo "[INFO] preserve existing ${VENDOR_PATH}/shmem across vendor reinstall"
+            cp -a "${VENDOR_PATH}/shmem" "${SHMEM_BACKUP_DIR}/shmem"
+        fi
         # The generated installer exits under set -e if a new package adds a
         # top-level op_impl child that the old install tree did not have.
         echo "[INFO] remove stale custom_xllm_math vendor before reinstall"
         rm -rf "${VENDOR_PATH}"
     fi
-    ./cann-ops-xllm-custom*.run --install-path="$OPP_INSTALL_PATH"
+    local install_rc=0
+    ./cann-ops-xllm-custom*.run --install-path="$OPP_INSTALL_PATH" || install_rc=$?
+    if [ -n "${SHMEM_BACKUP_DIR}" ] && { [ -e "${SHMEM_BACKUP_DIR}/shmem" ] || [ -L "${SHMEM_BACKUP_DIR}/shmem" ]; }; then
+        echo "[INFO] restore preserved ${VENDOR_PATH}/shmem"
+        mkdir -p "${VENDOR_PATH}"
+        rm -rf "${VENDOR_PATH}/shmem"
+        cp -a "${SHMEM_BACKUP_DIR}/shmem" "${VENDOR_PATH}/shmem"
+        rm -rf "${SHMEM_BACKUP_DIR}"
+    fi
+    if [ "${install_rc}" -ne 0 ]; then
+        return "${install_rc}"
+    fi
 }
 
 # ============================================================================
@@ -437,27 +497,85 @@ build_aclshmem() {
         return 0
     fi
 
+    # When building a selective op subset (-n) that excludes P2P comm ops, skip ACLSHMEM unless --build-shmem was explicitly set.
+    if [[ -n "${OP_NAME}" && "${EXPLICIT_BUILD_SHMEM}" != "true" ]]; then
+        local need_shmem="false"
+        local -a sel_ops=()
+        IFS=';' read -ra sel_ops <<< "${OP_NAME}"
+        local op_item
+        for op_item in "${sel_ops[@]}"; do
+            if [[ "${op_item}" == "xllm_p2p_allgather_dim1" || "${op_item}" == "xllm_p2p_allreduce_add_rms_norm" ]]; then
+                need_shmem="true"
+                break
+            fi
+        done
+        if [[ "${need_shmem}" != "true" ]]; then
+            echo ">>> Skip ACLSHMEM build: selected op(s) '${OP_NAME}' do not require ACLSHMEM"
+            return 0
+        fi
+    fi
+
     local shmem_script="${BASE_DIR}/build_shmem.sh"
     if [[ ! -f "${shmem_script}" ]]; then
         echo "[WARN] build_shmem.sh not found, skip ACLSHMEM build: ${shmem_script}"
         return 0
     fi
 
-    local soc="${SOC_VERSION_LIST[0]}"
-    if [[ "${soc}" == "ascend310p" ]]; then
-        echo ">>> Skip ACLSHMEM build: ascend310p does not support ACLSHMEM HCCS P2P"
+    # Filter supported non-310 SoCs BEFORE initializing third_party/shmem (so 310P/310P3-only builds stay offline-safe).
+    local -a supported_socs=()
+    local soc_ver
+    for soc_ver in "${SOC_VERSION_LIST[@]}"; do
+        if [[ -z "${soc_ver}" || "${soc_ver}" =~ ^ascend310 ]]; then
+            continue
+        fi
+        local seen="false"
+        local prev
+        for prev in "${supported_socs[@]}"; do
+            if [[ "${prev}" == "${soc_ver}" ]]; then
+                seen="true"
+                break
+            fi
+        done
+        if [[ "${seen}" == "false" ]]; then
+            supported_socs+=("${soc_ver}")
+        fi
+    done
+
+    if [[ ${#SOC_VERSION_LIST[@]} -gt 0 && ${#supported_socs[@]} -eq 0 ]]; then
+        echo ">>> Skip ACLSHMEM build: no supported non-310 SOC in (${SOC_VERSION_LIST[*]})"
         return 0
     fi
 
-    local -a shmem_args=(all)
-    if [[ -n "${soc}" ]]; then
-        shmem_args+=(--soc="${soc}")
+    if [[ ! -f "${BASE_DIR}/third_party/shmem/scripts/build.sh" ]]; then
+        echo "[INFO] ACLSHMEM submodule not initialized, fetching third_party/shmem..."
+        git -C "${BASE_DIR}" submodule update --init -- third_party/shmem
     fi
-    if [[ "${INSTALL_SHMEM}" != "true" ]]; then
-        echo "[INFO] ACLSHMEM artifact installation disabled (--no-install-shmem)"
-        shmem_args+=(--no-install)
+
+    if [[ ${#supported_socs[@]} -eq 0 ]]; then
+        local -a shmem_args=(all)
+        if [[ "${INSTALL_SHMEM}" != "true" ]]; then
+            echo "[INFO] ACLSHMEM artifact installation disabled (--no-install-shmem)"
+            shmem_args+=(--no-install)
+        fi
+        stdbuf -oL bash "${shmem_script}" "${shmem_args[@]}"
+        return 0
     fi
-    stdbuf -oL bash "${shmem_script}" "${shmem_args[@]}"
+
+    for soc_ver in "${supported_socs[@]}"; do
+        echo ">>> Building ACLSHMEM for SOC=${soc_ver}"
+        local -a shmem_args=(all --soc="${soc_ver}")
+        if [[ ${#SOC_VERSION_LIST[@]} -gt 1 ]]; then
+            shmem_args+=(--output-subdir="${soc_ver}")
+            if [[ "${INSTALL_SHMEM}" == "true" && -n "${ASCEND_HOME_PATH:-}" ]]; then
+                shmem_args+=(--install-prefix="${ASCEND_HOME_PATH}/opp/vendors/custom_xllm_math/shmem/${soc_ver}")
+            fi
+        fi
+        if [[ "${INSTALL_SHMEM}" != "true" ]]; then
+            echo "[INFO] ACLSHMEM artifact installation disabled (--no-install-shmem)"
+            shmem_args+=(--no-install)
+        fi
+        stdbuf -oL bash "${shmem_script}" "${shmem_args[@]}"
+    done
 }
 
 # ============================================================================

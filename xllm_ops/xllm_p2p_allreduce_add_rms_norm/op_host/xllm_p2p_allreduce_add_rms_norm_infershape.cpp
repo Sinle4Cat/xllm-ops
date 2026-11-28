@@ -18,14 +18,26 @@
 namespace ops {
 static ge::graphStatus XllmP2pAllreduceAddRmsNormInferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* xShape = context->GetInputShape(0);
-    if (xShape == nullptr) return ge::GRAPH_FAILED;
-    *context->GetOutputShape(0) = *xShape;
-    *context->GetOutputShape(1) = *xShape;
+    auto* yOutShape = context->GetOutputShape(0);
+    auto* rOutShape = context->GetOutputShape(1);
+    if (xShape == nullptr || yOutShape == nullptr || rOutShape == nullptr) return ge::GRAPH_FAILED;
+    if (xShape->GetDimNum() < 1U) return ge::GRAPH_FAILED;
+    if (xShape->GetDimNum() == 1U && xShape->GetDim(0) == -2) {
+        *yOutShape = *xShape;
+        *rOutShape = *xShape;
+        return ge::GRAPH_SUCCESS;
+    }
+    const int64_t lastDim = xShape->GetDim(xShape->GetDimNum() - 1U);
+    if (lastDim >= 0 && lastDim != 2048) return ge::GRAPH_FAILED;
+    *yOutShape = *xShape;
+    *rOutShape = *xShape;
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmP2pAllreduceAddRmsNormInferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     auto dt = context->GetInputDataType(0);
     context->SetOutputDataType(0, dt);
     context->SetOutputDataType(1, dt);

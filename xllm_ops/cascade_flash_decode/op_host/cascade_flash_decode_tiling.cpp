@@ -16,10 +16,29 @@
 #include "../op_kernel/cascade_flash_decode_tiling.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#include <cstdio>
+#include <limits>
 
 namespace {
 inline uint64_t AlignUp512(uint64_t v) {
     return (v + 511ULL) & ~511ULL;
+}
+
+inline bool ValidateKvCacheShape(const gert::Shape& s, int64_t& outNblk) {
+    const size_t ndim = s.GetDimNum();
+    if (ndim == 4U) {
+        if (s.GetDim(1) != 128 || s.GetDim(2) != 1 || s.GetDim(3) != 256) {
+            return false;
+        }
+    } else if (ndim == 3U) {
+        if (s.GetDim(1) != 128 || s.GetDim(2) != 256) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    outNblk = s.GetDim(0);
+    return outNblk >= 1 && outNblk <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
 }
 } // namespace
 
@@ -30,29 +49,91 @@ static ge::graphStatus CascadeFlashDecodeTilingFunc(gert::TilingContext* context
         return ge::GRAPH_FAILED;
     }
     const auto* qShape = context->GetInputShape(0);
+    const auto* kShape = context->GetInputShape(1);
+    const auto* vShape = context->GetInputShape(2);
     const auto* btShape = context->GetInputShape(3);
+    const auto* slShape = context->GetInputShape(4);
     const auto* attrs = context->GetAttrs();
-    if (qShape == nullptr || btShape == nullptr || attrs == nullptr) {
+    if (qShape == nullptr || kShape == nullptr || vShape == nullptr ||
+        btShape == nullptr || slShape == nullptr || attrs == nullptr) {
+        std::fprintf(stderr, "[CascadeFlashDecode] missing required input shape or attrs\n");
         return ge::GRAPH_FAILED;
     }
 
     const auto& qStor = qShape->GetStorageShape();
+    const auto& kStor = kShape->GetStorageShape();
+    const auto& vStor = vShape->GetStorageShape();
     const auto& btStor = btShape->GetStorageShape();
-    uint32_t bAct = static_cast<uint32_t>(qStor.GetDim(0));
-    if (bAct == 0 || bAct > 64) {
+    const auto& slStor = slShape->GetStorageShape();
+
+    if (qStor.GetDimNum() != 3U ||
+        qStor.GetDim(0) < 1 || qStor.GetDim(0) > 64 ||
+        qStor.GetDim(1) != 8 || qStor.GetDim(2) != 256) {
+        std::fprintf(stderr, "[CascadeFlashDecode] invalid query shape: expected [1..64, 8, 256]\n");
         return ge::GRAPH_FAILED;
     }
-    uint32_t btStride = static_cast<uint32_t>(btStor.GetDim(btStor.GetDimNum() - 1));
+    const uint32_t bAct = static_cast<uint32_t>(qStor.GetDim(0));
+
+    int64_t kNblk = 0;
+    int64_t vNblk = 0;
+    if (!ValidateKvCacheShape(kStor, kNblk) || !ValidateKvCacheShape(vStor, vNblk) || kNblk != vNblk) {
+        std::fprintf(stderr, "[CascadeFlashDecode] invalid k_cache/v_cache shape: expected matching [Nblk>=1, 128, 1, 256]\n");
+        return ge::GRAPH_FAILED;
+    }
+
+    if (btStor.GetDimNum() != 2U ||
+        btStor.GetDim(0) < static_cast<int64_t>(bAct) ||
+        btStor.GetDim(1) < 1 ||
+        btStor.GetDim(1) > (std::numeric_limits<int32_t>::max() / 128)) {
+        std::fprintf(stderr, "[CascadeFlashDecode] invalid block_table shape: expected [>=B, btStride>=1]\n");
+        return ge::GRAPH_FAILED;
+    }
+    const uint32_t btStride = static_cast<uint32_t>(btStor.GetDim(1));
 
     const auto* gateDesc = context->GetOptionalInputDesc(5);
-    uint32_t hasGate = (gateDesc != nullptr) ? 1U : 0U;
+    const uint32_t hasGate = (gateDesc != nullptr) ? 1U : 0U;
+    if (hasGate != 0U) {
+        const auto* gateShape = context->GetOptionalInputShape(5);
+        if (gateShape == nullptr) {
+            std::fprintf(stderr, "[CascadeFlashDecode] missing optional gate shape\n");
+            return ge::GRAPH_FAILED;
+        }
+        const auto& gStor = gateShape->GetStorageShape();
+        if (gStor.GetDimNum() != 3U ||
+            gStor.GetDim(0) != static_cast<int64_t>(bAct) ||
+            gStor.GetDim(1) != 8 || gStor.GetDim(2) != 256) {
+            std::fprintf(stderr, "[CascadeFlashDecode] invalid gate shape: expected [B, 8, 256]\n");
+            return ge::GRAPH_FAILED;
+        }
+    }
 
     const float* pScale = attrs->GetAttrPointer<float>(0);
     const int64_t* pSlOff = attrs->GetAttrPointer<int64_t>(1);
     const int64_t* pSlStride = attrs->GetAttrPointer<int64_t>(2);
-    float scale = (pScale != nullptr) ? *pScale : 0.0625f;
-    uint32_t slOff = (pSlOff != nullptr) ? static_cast<uint32_t>(*pSlOff) : 0U;
-    uint32_t slStride = (pSlStride != nullptr) ? static_cast<uint32_t>(*pSlStride) : 1U;
+    const float scale = (pScale != nullptr) ? *pScale : 0.0625f;
+    const int64_t slOff64 = (pSlOff != nullptr) ? *pSlOff : 0;
+    const int64_t slStride64 = (pSlStride != nullptr) ? *pSlStride : 1;
+    const int64_t slElems = slStor.GetShapeSize();
+    if (slElems <= 0 || slOff64 < 0 || slStride64 < 0 ||
+        slOff64 > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+        slStride64 > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+        slOff64 >= slElems) {
+        std::fprintf(stderr, "[CascadeFlashDecode] invalid seq_lens size=%lld or slOff=%lld/slStride=%lld\n",
+                     static_cast<long long>(slElems), static_cast<long long>(slOff64),
+                     static_cast<long long>(slStride64));
+        return ge::GRAPH_FAILED;
+    }
+    if (bAct > 1U) {
+        const int64_t maxSpan = slElems - 1 - slOff64;
+        if (slStride64 > maxSpan / static_cast<int64_t>(bAct - 1U)) {
+            std::fprintf(stderr, "[CascadeFlashDecode] seq_lens out of bounds: slOff=%lld, slStride=%lld, B=%u, elems=%lld\n",
+                         static_cast<long long>(slOff64), static_cast<long long>(slStride64),
+                         bAct, static_cast<long long>(slElems));
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const uint32_t slOff = static_cast<uint32_t>(slOff64);
+    const uint32_t slStride = static_cast<uint32_t>(slStride64);
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t numAic = ascendcPlatform.GetCoreNumAic();
@@ -94,6 +175,11 @@ static ge::graphStatus CascadeFlashDecodeTilingFunc(gert::TilingContext* context
     uint32_t s1GroupTiles = (s1QGroups == 1U)
                                 ? ((s1NumTiles < maxGroupQt) ? s1NumTiles : maxGroupQt)
                                 : maxGroupQt;
+    if (static_cast<uint64_t>(s1QGroups) * static_cast<uint64_t>(s1GroupTiles) < static_cast<uint64_t>(s1NumTiles)) {
+        std::fprintf(stderr, "[CascadeFlashDecode] insufficient AIC cores (%u) to cover %u Q-tiles (s1QGroups=%u, s1GroupTiles=%u)\n",
+                     numAic, s1NumTiles, s1QGroups, s1GroupTiles);
+        return ge::GRAPH_FAILED;
+    }
 
     uint32_t tailSplits = 4U;
     if (bAct == 1U)       tailSplits = 4U;
@@ -145,7 +231,7 @@ static ge::graphStatus CascadeFlashDecodeTilingFunc(gert::TilingContext* context
     tiling->s1KvSplits = s1KvSplits;
     tiling->hasGate = hasGate;
     tiling->scale = scale;
-    tiling->pad0 = 0U;
+    tiling->numKvBlocks = static_cast<uint32_t>(kNblk);
     tiling->offOPart = offOPart;
     tiling->offMPart = offMPart;
     tiling->offLPart = offLPart;

@@ -18,13 +18,33 @@
 namespace ops {
 static ge::graphStatus XllmLseMergeBshTndInferShape(gert::InferShapeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* o1Shape = context->GetInputShape(0);
-    if (o1Shape == nullptr) return ge::GRAPH_FAILED;
-    *context->GetOutputShape(0) = *o1Shape;
+    auto* outShape = context->GetOutputShape(0);
+    if (o1Shape == nullptr || outShape == nullptr) return ge::GRAPH_FAILED;
+    const size_t ndim = o1Shape->GetDimNum();
+    if (ndim == 1U && o1Shape->GetDim(0) == -2) {
+        *outShape = *o1Shape;
+        return ge::GRAPH_SUCCESS;
+    }
+    if (ndim == 3U) {
+        if ((o1Shape->GetDim(1) >= 0 && o1Shape->GetDim(1) != 8) ||
+            (o1Shape->GetDim(2) >= 0 && o1Shape->GetDim(2) != 256)) {
+            return ge::GRAPH_FAILED;
+        }
+    } else if (ndim == 2U) {
+        if (o1Shape->GetDim(1) >= 0 && o1Shape->GetDim(1) != 2048) {
+            return ge::GRAPH_FAILED;
+        }
+    } else {
+        return ge::GRAPH_FAILED;
+    }
+    *outShape = *o1Shape;
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus XllmLseMergeBshTndInferDataType(gert::InferDataTypeContext* context)
 {
+    if (context == nullptr) return ge::GRAPH_FAILED;
     context->SetOutputDataType(0, context->GetInputDataType(0));
     return ge::GRAPH_SUCCESS;
 }

@@ -282,7 +282,10 @@ public:
     static constexpr float kInvH = 1.0f / static_cast<float>(kH);
 
     // Phase A (100% overlapped behind HCCS RTT): load residual & gamma,
-    // cast local_x/residual/gamma to FP32, compute local_x + residual and gamma + 1.0f.
+    // cast local_x, residual, and gamma to FP32, and compute gamma + 1.0f.
+    // Note: residual is kept separate in uResF and added ONLY AFTER all ranks
+    // finish reducing x in a rank-symmetric FP32 order, guaranteeing bit-exact
+    // cross-rank residual_out parity even under catastrophic cancellation.
     CATLASS_DEVICE
     void PrepareLocalOverlap(
         AscendC::GlobalTensor<bfloat16_t> const& resGm,
@@ -293,7 +296,7 @@ public:
         AscendC::LocalTensor<bfloat16_t>& uResBf,
         AscendC::LocalTensor<bfloat16_t>& uGamBf,
         AscendC::LocalTensor<float>& uXLocF,
-        AscendC::LocalTensor<float>& uTmpF,
+        AscendC::LocalTensor<float>& uResF,
         AscendC::LocalTensor<float>& uGamF) const
     {
         AscendC::DataCopy(uResBf, resGm[rowBase], el);
@@ -304,22 +307,42 @@ public:
         AscendC::Cast(uXLocF, uXLocBf, AscendC::RoundMode::CAST_NONE, el);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
-        AscendC::Cast(uTmpF, uResBf, AscendC::RoundMode::CAST_NONE, el);
+        AscendC::Cast(uResF, uResBf, AscendC::RoundMode::CAST_NONE, el);
         AscendC::Cast(uGamF, uGamBf, AscendC::RoundMode::CAST_NONE, kH);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Add(uXLocF, uXLocF, uTmpF, el);
         AscendC::Adds(uGamF, uGamF, 1.0f, kH);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    // Phase B: Load one peer's payload from local receive slot and accumulate in FP32.
+    // Phase B1: Load first peer payload directly into uAccF (rank-0 start for myRank > 0).
+    CATLASS_DEVICE
+    void LoadPeerToAcc(
+        AscendC::GlobalTensor<bfloat16_t> const& locDataGm,
+        uint64_t dataOff,
+        uint32_t el,
+        AscendC::LocalTensor<bfloat16_t>& uPeerBf,
+        AscendC::LocalTensor<float>& uAccF) const
+    {
+        AscendC::DataCopy(uPeerBf, locDataGm[dataOff], el);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
+
+        AscendC::Cast(uAccF, uPeerBf, AscendC::RoundMode::CAST_NONE, el);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+    }
+
+    // Phase B2: Load one peer's payload from local receive slot and accumulate in FP32.
+    // Explicitly synchronizes V -> MTE2 on uPeerBf so multi-peer loops (TP4/TP8)
+    // cannot overwrite uPeerBf before Cast completes reading it.
     CATLASS_DEVICE
     void AccumulatePeer(
         AscendC::GlobalTensor<bfloat16_t> const& locDataGm,
         uint64_t dataOff,
         uint32_t el,
         AscendC::LocalTensor<bfloat16_t>& uPeerBf,
-        AscendC::LocalTensor<float>& uXLocF,
+        AscendC::LocalTensor<float>& uAccF,
         AscendC::LocalTensor<float>& uTmpF) const
     {
         AscendC::DataCopy(uPeerBf, locDataGm[dataOff], el);
@@ -327,8 +350,21 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
 
         AscendC::Cast(uTmpF, uPeerBf, AscendC::RoundMode::CAST_NONE, el);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Add(uXLocF, uXLocF, uTmpF, el);
+        AscendC::Add(uAccF, uAccF, uTmpF, el);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+    }
+
+    // Phase B3: Add local residual after cross-rank x reduction completes.
+    CATLASS_DEVICE
+    void AddTensorFp32(
+        AscendC::LocalTensor<float>& uAccF,
+        AscendC::LocalTensor<float> const& uRhsF,
+        uint32_t el) const
+    {
+        AscendC::Add(uAccF, uAccF, uRhsF, el);
         AscendC::PipeBarrier<PIPE_V>();
     }
 

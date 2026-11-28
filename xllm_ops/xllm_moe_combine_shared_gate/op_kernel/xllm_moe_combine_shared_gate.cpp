@@ -118,15 +118,17 @@ extern "C" __global__ __aicore__ void xllm_moe_combine_shared_gate(
         }
 
         const uint32_t metaOff = (t - static_cast<uint32_t>(cachedT0)) * kK;
+        const uint64_t g2Rows = static_cast<uint64_t>(td.g2Rows);
         uint64_t actRows[kK];
         float actWs[kK];
         uint32_t nAct = 0U;
         for (uint32_t k = 0; k < kK; ++k) {
             float w = probF.GetValue(metaOff + k);
             if (w == 0.0f) continue; // EP=2 remote experts have weight==0 -> skip HBM read & OOB-safe!
-            int32_t rid = idsCache.GetValue(metaOff + k);
-            if (rid < 0) rid = -rid;
-            actRows[nAct] = static_cast<uint64_t>(rid);
+            int64_t rid64 = static_cast<int64_t>(idsCache.GetValue(metaOff + k));
+            if (rid64 < 0) rid64 = -rid64;
+            if (static_cast<uint64_t>(rid64) >= g2Rows) continue;
+            actRows[nAct] = static_cast<uint64_t>(rid64);
             actWs[nAct] = w;
             ++nAct;
         }

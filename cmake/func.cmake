@@ -261,7 +261,8 @@ function(add_ops_info_target)
             ${OPS_INFO_JSON}
             COMMAND mkdir -p ${CUSTOM_OPS_INFO_DIR}
             COMMAND cp -f ${OPS_INFO_JSON} ${CUSTOM_OPS_INFO_DIR}
-            DEPENDS ${generate_aclnn_srcs} ${generate_aclnn_inner_srcs} ${generate_exclude_proto_srcs}
+            DEPENDS ${OPS_INFO_INPUTS}
+                    ${generate_aclnn_srcs} ${generate_aclnn_inner_srcs} ${generate_exclude_proto_srcs}
                     ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
                     ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY}
     )

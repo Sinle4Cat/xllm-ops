@@ -20,6 +20,7 @@ ACTION="all"
 INSTALL_ARTIFACTS="true"
 CLEAN_BUILD="false"
 INSTALL_PREFIX=""
+OUTPUT_SUBDIR=""
 
 parse_args() {
     for arg in "$@"; do
@@ -29,6 +30,9 @@ parse_args() {
                 ;;
             --install-prefix=*)
                 INSTALL_PREFIX="${arg#*=}"
+                ;;
+            --output-subdir=*)
+                OUTPUT_SUBDIR="${arg#*=}"
                 ;;
             --no-install)
                 INSTALL_ARTIFACTS="false"
@@ -55,14 +59,14 @@ parse_args() {
 }
 
 build_shmem() {
-    if [[ "${SOC}" == "ascend310p" ]]; then
+    if [[ "${SOC}" =~ ^ascend310 ]]; then
         echo "[WARN] SOC=${SOC} does not support ACLSHMEM HCCS P2P, skip build"
         return 0
     fi
 
     if [[ ! -f "${SHMEM_DIR}/scripts/build.sh" ]]; then
         echo "[ERROR] ACLSHMEM submodule not initialized (missing ${SHMEM_DIR}/scripts/build.sh)" >&2
-        echo "        Please run: git submodule update --init --recursive third_party/shmem" >&2
+        echo "        Please run: git submodule update --init -- third_party/shmem" >&2
         exit 1
     fi
 
@@ -85,6 +89,20 @@ build_shmem() {
         bash scripts/build.sh "${shmem_args[@]}"
     )
     echo "[build_shmem] Build completed: ${SHMEM_DIR}/install/shmem"
+
+    # Stage build outputs under output/shmem[/<subdir>] even when --no-install is used
+    # so multi-SoC build-only invocations do not overwrite each other.
+    local out_dir="${SCRIPT_DIR}/output/shmem"
+    if [[ -n "${OUTPUT_SUBDIR}" ]]; then
+        out_dir="${SCRIPT_DIR}/output/shmem/${OUTPUT_SUBDIR}"
+    elif [[ -n "${INSTALL_PREFIX}" ]]; then
+        out_dir="${SCRIPT_DIR}/output/shmem/${SOC}"
+    fi
+    if [[ -d "${SHMEM_DIR}/install/shmem" ]]; then
+        mkdir -p "${out_dir}"
+        cp -rf "${SHMEM_DIR}/install/shmem/." "${out_dir}/"
+        echo "[build_shmem] Staged ACLSHMEM build output to ${out_dir}"
+    fi
 }
 
 install_shmem() {
@@ -92,7 +110,7 @@ install_shmem() {
         echo "[build_shmem] Skip installation (--no-install)"
         return 0
     fi
-    if [[ "${SOC}" == "ascend310p" ]]; then
+    if [[ "${SOC}" =~ ^ascend310 ]]; then
         return 0
     fi
 
@@ -103,6 +121,11 @@ install_shmem() {
     fi
 
     local out_dir="${SCRIPT_DIR}/output/shmem"
+    if [[ -n "${OUTPUT_SUBDIR}" ]]; then
+        out_dir="${SCRIPT_DIR}/output/shmem/${OUTPUT_SUBDIR}"
+    elif [[ -n "${INSTALL_PREFIX}" ]]; then
+        out_dir="${SCRIPT_DIR}/output/shmem/${SOC}"
+    fi
     mkdir -p "${out_dir}"
     cp -rf "${src_dir}/." "${out_dir}/"
     echo "[build_shmem] Copied ACLSHMEM artifacts to ${out_dir}"

@@ -14,6 +14,7 @@
  */
 
 #include "../op_kernel/xllm_fused_moe_decode_tiling.h"
+#include <cstdio>
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 
@@ -21,18 +22,39 @@ namespace {
 inline uint64_t AlignUp512(uint64_t v) {
     return (v + 511ULL) & ~511ULL;
 }
+inline ge::graphStatus RejectFusedMoe(const char* msg) {
+    std::fprintf(stderr, "XllmFusedMoeDecode: %s\n", msg);
+    return ge::GRAPH_FAILED;
+}
 } // namespace
 
 namespace optiling {
 static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context)
 {
-    if (context == nullptr) return ge::GRAPH_FAILED;
+    if (context == nullptr) return RejectFusedMoe("null tiling context");
     const auto* hShape = context->GetInputShape(0);
+    const auto* idsShape = context->GetInputShape(1);
+    const auto* wgtShape = context->GetInputShape(2);
     const auto* w13Shape = context->GetInputShape(3);
-    if (hShape == nullptr || w13Shape == nullptr) return ge::GRAPH_FAILED;
+    const auto* w2Shape = context->GetInputShape(4);
+    if (hShape == nullptr || idsShape == nullptr || wgtShape == nullptr ||
+        w13Shape == nullptr || w2Shape == nullptr) {
+        return RejectFusedMoe("missing required input shape");
+    }
+
     const auto& hs = hShape->GetStorageShape();
-    uint32_t T = static_cast<uint32_t>(hs.GetDim(0));
-    if (T == 0U || T > 64U) return ge::GRAPH_FAILED;
+    if (hs.GetDimNum() != 2 || hs.GetDim(0) < 1 || hs.GetDim(0) > 64 || hs.GetDim(1) != 2048) {
+        return RejectFusedMoe("hidden_states must be [T, 2048] with 1 <= T <= 64");
+    }
+    const int64_t tSigned = hs.GetDim(0);
+    const uint32_t T = static_cast<uint32_t>(tSigned);
+    const int64_t mSigned = tSigned * 8;
+
+    const auto& idsSt = idsShape->GetStorageShape();
+    const auto& wgtSt = wgtShape->GetStorageShape();
+    if (idsSt.GetShapeSize() != mSigned || wgtSt.GetShapeSize() != mSigned) {
+        return RejectFusedMoe("topk_ids and topk_weights must have T*8 elements");
+    }
 
     int64_t epStart = 0;
     int64_t epEnd = 256;
@@ -43,18 +65,127 @@ static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context
         if (p0 != nullptr) epStart = *p0;
         if (p1 != nullptr) epEnd = *p1;
     }
-    if (epStart < 0) epStart = 0;
-    if (epEnd <= epStart) epEnd = epStart + 256;
+    if (epStart < 0 || epEnd <= epStart || epEnd > 256) {
+        return RejectFusedMoe("ep_start/ep_end must satisfy 0 <= ep_start < ep_end <= 256");
+    }
 
     const auto& w13Orig = w13Shape->GetOriginShape();
+    const auto& w2Orig = w2Shape->GetOriginShape();
+    if (w13Orig.GetDimNum() != 3 || w2Orig.GetDimNum() != 3) {
+        return RejectFusedMoe("w13 and w2 must be 3D tensors");
+    }
     const int64_t w13E = w13Orig.GetDim(0);
-    const bool isEp2 = (w13E == 128) || ((epEnd - epStart) == 128);
+    const int64_t w2E = w2Orig.GetDim(0);
+    if ((w13E != 128 && w13E != 256) || w2E != w13E) {
+        return RejectFusedMoe("w13/w2 expert count must match and be 128 (EP2) or 256 (EP1)");
+    }
+    if ((epEnd - epStart) != w13E) {
+        return RejectFusedMoe("ep_end - ep_start must match local expert count of w13/w2");
+    }
+    const bool isEp2 = (w13E == 128);
     const uint64_t w13N = isEp2 ? 1024ULL : 512ULL;
     const uint64_t inter = isEp2 ? 512ULL : 256ULL;
 
-    uint32_t hasShared = (context->GetOptionalInputDesc(5) != nullptr) ? 1U : 0U;
-    uint32_t hasSharedGate =
-        (hasShared != 0U && context->GetOptionalInputDesc(6) != nullptr) ? 1U : 0U;
+    const auto* w13Desc = context->GetInputDesc(3);
+    const auto* w2Desc = context->GetInputDesc(4);
+    if (w13Desc == nullptr || w2Desc == nullptr) {
+        return RejectFusedMoe("missing w13/w2 tensor desc");
+    }
+    const auto w13Fmt = w13Desc->GetStorageFormat();
+    const auto w2Fmt = w2Desc->GetStorageFormat();
+    if (w13Fmt != w2Fmt) {
+        return RejectFusedMoe("w13 and w2 storage formats must match");
+    }
+    const bool w13IsNd = (w13Fmt == ge::FORMAT_ND);
+    const bool w13IsNz = (w13Fmt == ge::FORMAT_FRACTAL_NZ);
+    if (!w13IsNd && !w13IsNz) {
+        return RejectFusedMoe("w13 and w2 storage format must be ND or FRACTAL_NZ");
+    }
+    if (!isEp2 && w13IsNd) {
+        return RejectFusedMoe("EP1 (256 experts) requires FRACTAL_NZ weights (ND unsupported on Key1)");
+    }
+
+    // Validate weight matrix dimensions for the selected layout
+    if (!isEp2) {
+        // EP1 NZ_NN (Key1): requires logical w13 [256, 2048, 512], w2 [256, 256, 2048]
+        // and explicit 4D/5D physical FRACTAL_NZ_NN storage ([256, N1=32, K1=128, 16, 16] / [256, N1=128, K1=16, 16, 16])
+        if (w13Orig.GetDim(1) != 2048 || w13Orig.GetDim(2) != 512 ||
+            w2Orig.GetDim(1) != 256 || w2Orig.GetDim(2) != 2048) {
+            return RejectFusedMoe("EP1 requires w13 [256,2048,512] and w2 [256,256,2048]");
+        }
+        const auto& w13Stor = w13Shape->GetStorageShape();
+        const auto& w2Stor = w2Shape->GetStorageShape();
+        const bool w13NzOk =
+            (w13Stor.GetDimNum() == 5U && w13Stor.GetDim(0) == 256 &&
+             w13Stor.GetDim(1) == 32 && w13Stor.GetDim(2) == 128 &&
+             w13Stor.GetDim(3) == 16 && w13Stor.GetDim(4) == 16) ||
+            (w13Stor.GetDimNum() == 4U && w13Stor.GetDim(0) == 256 &&
+             w13Stor.GetDim(1) == 32 && w13Stor.GetDim(2) == 2048 && w13Stor.GetDim(3) == 16);
+        const bool w2NzOk =
+            (w2Stor.GetDimNum() == 5U && w2Stor.GetDim(0) == 256 &&
+             w2Stor.GetDim(1) == 128 && w2Stor.GetDim(2) == 16 &&
+             w2Stor.GetDim(3) == 16 && w2Stor.GetDim(4) == 16) ||
+            (w2Stor.GetDimNum() == 4U && w2Stor.GetDim(0) == 256 &&
+             w2Stor.GetDim(1) == 128 && w2Stor.GetDim(2) == 256 && w2Stor.GetDim(3) == 16);
+        if (!w13NzOk || !w2NzOk) {
+            return RejectFusedMoe("EP1 NZ_NN physical FRACTAL_NZ packing mismatch (require 4D/5D NZ storage)");
+        }
+    } else if (w13IsNd) {
+        // EP2 ND_NT (Key3): w13 [128, 1024, 2048], w2 [128, 2048, 512]
+        if (w13Orig.GetDim(1) != 1024 || w13Orig.GetDim(2) != 2048 ||
+            w2Orig.GetDim(1) != 2048 || w2Orig.GetDim(2) != 512) {
+            return RejectFusedMoe("EP2 ND_NT requires w13 [128,1024,2048] and w2 [128,2048,512]");
+        }
+    } else {
+        // EP2 NZ_NT (Key2): requires logical [128, 1024, 2048] / [128, 2048, 512]
+        // and explicit 4D/5D physical FRACTAL_NZ storage ([128, K1=128, N1=64, 16, 16] / [128, K1=32, N1=128, 16, 16])
+        if (w13Orig.GetDim(1) != 1024 || w13Orig.GetDim(2) != 2048 ||
+            w2Orig.GetDim(1) != 2048 || w2Orig.GetDim(2) != 512) {
+            return RejectFusedMoe("EP2 NZ_NT requires logical w13 [128,1024,2048] and w2 [128,2048,512]");
+        }
+        const auto& w13Stor = w13Shape->GetStorageShape();
+        const auto& w2Stor = w2Shape->GetStorageShape();
+        const bool w13NzOk =
+            (w13Stor.GetDimNum() == 5U && w13Stor.GetDim(0) == 128 &&
+             w13Stor.GetDim(1) == 128 && w13Stor.GetDim(2) == 64 &&
+             w13Stor.GetDim(3) == 16 && w13Stor.GetDim(4) == 16) ||
+            (w13Stor.GetDimNum() == 4U && w13Stor.GetDim(0) == 128 &&
+             w13Stor.GetDim(1) == 128 && w13Stor.GetDim(2) == 1024 && w13Stor.GetDim(3) == 16);
+        const bool w2NzOk =
+            (w2Stor.GetDimNum() == 5U && w2Stor.GetDim(0) == 128 &&
+             w2Stor.GetDim(1) == 32 && w2Stor.GetDim(2) == 128 &&
+             w2Stor.GetDim(3) == 16 && w2Stor.GetDim(4) == 16) ||
+            (w2Stor.GetDimNum() == 4U && w2Stor.GetDim(0) == 128 &&
+             w2Stor.GetDim(1) == 32 && w2Stor.GetDim(2) == 2048 && w2Stor.GetDim(3) == 16);
+        if (!w13NzOk || !w2NzOk) {
+            return RejectFusedMoe("EP2 NZ_NT physical FRACTAL_NZ packing mismatch (require 4D/5D NZ storage)");
+        }
+    }
+
+    const bool hasSharedOpt = (context->GetOptionalInputDesc(5) != nullptr);
+    const bool hasSharedGateOpt = (context->GetOptionalInputDesc(6) != nullptr);
+    if (!hasSharedOpt && hasSharedGateOpt) {
+        return RejectFusedMoe("shared_gate_w provided without shared_out");
+    }
+    if (hasSharedOpt) {
+        const auto* shShape = context->GetOptionalInputShape(5);
+        if (shShape == nullptr || shShape->GetStorageShape().GetShapeSize() != tSigned * 2048) {
+            return RejectFusedMoe("shared_out must contain T*2048 elements");
+        }
+    }
+    if (hasSharedGateOpt) {
+        const auto* gwShape = context->GetOptionalInputShape(6);
+        if (gwShape == nullptr || gwShape->GetStorageShape().GetShapeSize() != 2048) {
+            return RejectFusedMoe("shared_gate_w must contain 2048 elements");
+        }
+    }
+    uint32_t hasShared = hasSharedOpt ? 1U : 0U;
+    uint32_t hasSharedGate = hasSharedGateOpt ? 1U : 0U;
+
+    const auto* outShape = context->GetOutputShape(0);
+    if (outShape != nullptr && outShape->GetStorageShape().GetShapeSize() != tSigned * 2048) {
+        return RejectFusedMoe("output shape must match hidden_states [T, 2048]");
+    }
 
     auto plat = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t numAic = plat.GetCoreNumAic();
@@ -78,7 +209,7 @@ static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context
     off += AlignUp512(M * 2048ULL * sizeof(float));
 
     auto* td = context->GetTilingData<XllmFusedMoeDecodeTilingData>();
-    if (td == nullptr) return ge::GRAPH_FAILED;
+    if (td == nullptr) return RejectFusedMoe("null tiling data buffer");
     td->numTokens = T;
     td->numAic = numAic;
     td->hasShared = hasShared;
@@ -93,13 +224,10 @@ static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context
 
     size_t sysWs = static_cast<size_t>(plat.GetLibApiWorkSpaceSize());
     size_t* ws = context->GetWorkspaceSizes(1);
-    if (ws == nullptr) return ge::GRAPH_FAILED;
+    if (ws == nullptr) return RejectFusedMoe("null workspace pointer");
     ws[0] = static_cast<size_t>(off) + sysWs;
 
-    const auto* w13Desc = context->GetInputDesc(3);
-    const bool isNdWeight =
-        (w13Desc != nullptr && w13Desc->GetStorageFormat() == ge::FORMAT_ND);
-    context->SetTilingKey(isEp2 ? (isNdWeight ? 3ULL : 2ULL) : 1ULL);
+    context->SetTilingKey(isEp2 ? (w13IsNd ? 3ULL : 2ULL) : 1ULL);
     context->SetBlockDim(numAic);
     return ge::GRAPH_SUCCESS;
 }

@@ -16,6 +16,8 @@
 #include "../op_kernel/xllm_moe_gating_topk8_tiling.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#include <cstdio>
+#include <limits>
 
 namespace optiling {
 static ge::graphStatus XllmMoeGatingTopk8TilingFunc(gert::TilingContext* context)
@@ -23,7 +25,14 @@ static ge::graphStatus XllmMoeGatingTopk8TilingFunc(gert::TilingContext* context
     if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* xShape = context->GetInputShape(0);
     if (xShape == nullptr) return ge::GRAPH_FAILED;
-    uint32_t T = static_cast<uint32_t>(xShape->GetStorageShape().GetDim(0));
+    const auto& st = xShape->GetStorageShape();
+    if (st.GetDimNum() != 2U || st.GetDim(0) < 0 ||
+        st.GetDim(0) > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+        st.GetDim(1) != 256) {
+        std::fprintf(stderr, "[XllmMoeGatingTopk8] invalid input shape: expected [T>=0, 256]\n");
+        return ge::GRAPH_FAILED;
+    }
+    uint32_t T = static_cast<uint32_t>(st.GetDim(0));
 
     auto plat = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t maxAiv = plat.GetCoreNumAiv();

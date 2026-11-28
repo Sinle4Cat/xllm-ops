@@ -102,11 +102,22 @@ extern "C" __global__ __aicore__ void xllm_split_qkv_rmsnorm_mrope(
     auto tmpC = ropeTmp[2U * rtStride];
     auto tmpD = ropeTmp[3U * rtStride];
 
-    // Load constant gather pattern & Q/K weights once per core (using inBuf[0] scratch)
-    DataCopy(patI32, gmPat, 256);
+    // Load constant gather pattern (64 entries only, avoids over-reading [64] tensors) & Q/K weights once per core
+    DataCopy(patI32, gmPat, kRope);
     DataCopy(inBuf[0][0],  gmWQ, kD);
     DataCopy(inBuf[0][kD], gmWK, kD);
+    SetFlag<HardEvent::MTE2_S>(3);
     SetFlag<HardEvent::MTE2_V>(3);
+    WaitFlag<HardEvent::MTE2_S>(3);
+    constexpr int32_t kMaxCsByteOff = static_cast<int32_t>(kCsCols * sizeof(bfloat16_t)); // 384 bytes
+    for (uint32_t i = 0U; i < kRope; ++i) {
+        int32_t off = patI32.GetValue(i);
+        if (off < 0 || off >= kMaxCsByteOff || (off & 1) != 0) {
+            patI32.SetValue(i, 0);
+        }
+    }
+    SetFlag<HardEvent::S_V>(3);
+    WaitFlag<HardEvent::S_V>(3);
     WaitFlag<HardEvent::MTE2_V>(3);
     Cast(wQF, inBuf[0][0],  RoundMode::CAST_NONE, kD);
     Cast(wKF, inBuf[0][kD], RoundMode::CAST_NONE, kD);

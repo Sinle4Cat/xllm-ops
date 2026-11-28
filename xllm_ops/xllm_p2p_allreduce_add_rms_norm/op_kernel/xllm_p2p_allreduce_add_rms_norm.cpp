@@ -44,6 +44,7 @@ extern "C" __global__ __aicore__ void xllm_p2p_allreduce_add_rms_norm(
             typename CommAdapter::Params(local_ipc, peer_ipc, 0U),
             td.numTokens,
             td.numCores,
+            td.maxSupportedPeers,
             td.eps};
         Kernel kernel;
         kernel(params);
@@ -62,6 +63,7 @@ extern "C" __global__ __aicore__ void xllm_p2p_allreduce_add_rms_norm(
             typename CommAdapter::Params(local_ipc),
             td.numTokens,
             td.numCores,
+            td.maxSupportedPeers,
             td.eps};
         Kernel kernel;
         kernel(params);
