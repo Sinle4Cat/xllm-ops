@@ -157,8 +157,10 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
 
         // Overlapped on Scalar pipe while MTE2 fetches x + local_gen from HBM!
+        static constexpr uint64_t kBytesPerPeer =
+            kDataBytesPerPeer + kFlagI64PerPeer * sizeof(int64_t);
         CommAdapter comm;
-        const bool commOk = comm.Init(params.commParams);
+        const bool commOk = comm.Init(params.commParams, kBytesPerPeer);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
         if (!commOk || comm.GetPeerCount() > params.maxSupportedPeers) {

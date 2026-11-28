@@ -71,7 +71,7 @@ public:
     {}
 
     CATLASS_DEVICE
-    bool Init(Params const& params)
+    bool Init(Params const& params, uint64_t /*bytesPerPeer*/ = 0ULL)
     {
         if (params.localBase == nullptr || params.peerBase == nullptr || params.rankIdx >= 2U) {
             return false;
@@ -152,13 +152,18 @@ public:
     {}
 
     CATLASS_DEVICE
-    bool Init(Params const& params)
+    bool Init(Params const& params, uint64_t bytesPerPeer = 0ULL)
     {
         if (params.symmetricBase == nullptr) {
             return false;
         }
-        Catccos::Arch::ShmemComm::Params shmemParams(params.symmetricBase);
-        shmemComm_.Init(shmemParams);
+        // Validate ACLSHMEM device state and symmetric-heap bounds BEFORE calling shmem_ptr(),
+        // because aclshmem_ptr() performs unchecked pointer arithmetic (p2p_heap[pe] + (ptr - heap_base)).
+        __gm__ aclshmem_device_host_state_t* devState = aclshmemi_get_state();
+        if (devState == nullptr || devState->heap_base == nullptr ||
+            devState->p2p_device_heap_base == nullptr || devState->heap_size == 0U) {
+            return false;
+        }
 
         // Single-cacheline metadata fetch (avoids extra team_pools pointer chase)
         const int32_t myPe = aclshmemi_get_my_pe();
@@ -167,15 +172,31 @@ public:
             return false;
         }
 
+        const uint64_t symAddr  = reinterpret_cast<uint64_t>(params.symmetricBase);
+        const uint64_t heapBase = reinterpret_cast<uint64_t>(devState->heap_base);
+        const uint64_t heapSize = static_cast<uint64_t>(devState->heap_size);
+        const uint32_t peerCnt  = static_cast<uint32_t>(nPes - 1);
+        const uint64_t reqBytes = static_cast<uint64_t>(peerCnt) * bytesPerPeer;
+        if (symAddr < heapBase || (symAddr - heapBase) >= heapSize ||
+            reqBytes > (heapSize - (symAddr - heapBase))) {
+            return false;
+        }
+
+        Catccos::Arch::ShmemComm::Params shmemParams(params.symmetricBase);
+        shmemComm_.Init(shmemParams);
+
         localBase_ = params.symmetricBase;
         rankIdx_   = static_cast<uint32_t>(myPe);
         rankSize_  = static_cast<uint32_t>(nPes);
-        peerCount_ = rankSize_ - 1U;
+        peerCount_ = peerCnt;
 
         if (peerCount_ == 1U) {
             // TP2 register-only fast path: zero stack array access on hot path,
             // while also populating slot-0 entries so generic getters stay valid.
             fastPeer0Rank_ = 1U - rankIdx_;
+            if (devState->p2p_device_heap_base[fastPeer0Rank_] == nullptr) {
+                return false;
+            }
             fastPeer0Base_ = reinterpret_cast<GM_ADDR>(
                 shmemComm_.GetPeerMem(static_cast<int32_t>(fastPeer0Rank_)));
             if (fastPeer0Base_ == nullptr) {
@@ -190,6 +211,9 @@ public:
             for (uint32_t r = 0U; r < rankSize_; ++r) {
                 if (r == rankIdx_) {
                     continue;
+                }
+                if (devState->p2p_device_heap_base[r] == nullptr) {
+                    return false;
                 }
                 GM_ADDR peerPtr =
                     reinterpret_cast<GM_ADDR>(shmemComm_.GetPeerMem(static_cast<int32_t>(r)));

@@ -424,16 +424,16 @@ dump_selected_ops
   set -euo pipefail
   exec > >(stdbuf -oL cat)
 
-  log "subshell cwd before cd=$(pwd)"
-  #cd csrc
-  log "subshell cwd after cd=$(pwd)"
-  log "cleaning xllm_ops output dirs (keep build dir for incremental compilation)"
-  rm -rf -- output build_out
-
   : "${ROOT_DIR:?ROOT_DIR is not set}"
   : "${CUSTOM_OPS:?CUSTOM_OPS is not set}"
   : "${SOC_VERSION:?SOC_VERSION is not set}"
   : "${SOC_ARG:?SOC_ARG is not set}"
+
+  log "subshell cwd before cd=$(pwd)"
+  cd "${ROOT_DIR}"
+  log "subshell cwd after cd=$(pwd)"
+  log "cleaning xllm_ops output dirs (keep build dir for incremental compilation)"
+  rm -rf -- output build_out
 
   log "build command: bash build.sh --pkg --ops=\"${CUSTOM_OPS}\" --soc=\"${SOC_ARG}\""
   log "building custom ops ${CUSTOM_OPS} for ${SOC_VERSION}"

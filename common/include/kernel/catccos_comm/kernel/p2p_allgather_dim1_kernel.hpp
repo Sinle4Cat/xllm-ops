@@ -128,8 +128,10 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
         }
 
+        static constexpr uint64_t kBytesPerPeer =
+            kRingBytesPerPeer + kFlagI64PerPeer * sizeof(int64_t);
         CommAdapter comm;
-        const bool commOk = comm.Init(params.commParams);
+        const bool commOk = comm.Init(params.commParams, kBytesPerPeer);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
         if (!commOk || comm.GetRankSize() != params.expectedWorldSize) {
