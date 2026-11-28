@@ -418,29 +418,14 @@ __aicore__ inline void UnpackState16KInPlace(__ubuf__ float* hBuf, __ubuf__ floa
 }
 
 template <typename StateT>
-__aicore__ inline void StoreState16KViaAcc(__gm__ StateT* dstGm, __ubuf__ float* srcFp32, __ubuf__ float* accBuf) {
-  auto* accState = reinterpret_cast<__ubuf__ StateT*>(accBuf);
+__aicore__ inline void CastFp32ToState16K(__ubuf__ StateT* dst16, __ubuf__ float* srcFp32) {
   if constexpr (IsSameType<StateT, bfloat16_t>::value) {
-    vconv_f322bf16r(accState, srcFp32, 128, 1, 1, 4, 8);
+    vconv_f322bf16r(dst16,        srcFp32,        128, 1, 1, 4, 8);
+    vconv_f322bf16r(dst16 + 8192, srcFp32 + 8192, 128, 1, 1, 4, 8);
   } else {
-    vconv_f322f16r(accState, srcFp32, 128, 1, 1, 4, 8);
+    vconv_f322f16r(dst16,        srcFp32,        128, 1, 1, 4, 8);
+    vconv_f322f16r(dst16 + 8192, srcFp32 + 8192, 128, 1, 1, 4, 8);
   }
-  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
-  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
-  copy_ubuf_to_gm(dstGm, accState, 0, 1, 512, 0, 0);
-  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-
-  if constexpr (IsSameType<StateT, bfloat16_t>::value) {
-    vconv_f322bf16r(accState, srcFp32 + 8192, 128, 1, 1, 4, 8);
-  } else {
-    vconv_f322f16r(accState, srcFp32 + 8192, 128, 1, 1, 4, 8);
-  }
-  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
-  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
-  copy_ubuf_to_gm(dstGm + 8192, accState, 0, 1, 512, 0, 0);
-  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
 }
 
 template <bool Fla, typename StateT = float>
@@ -463,14 +448,24 @@ __aicore__ inline void RunOneTokenStep(
     float decayVal,
     float betaVal,
     __ubuf__ bfloat16_t* roBf16Row,
-    __gm__ StateT* ssmCheckpointDstGm) {
+    __gm__ StateT* ssmCheckpointDstGm,
+    bool waitStoreSrcOnFirst = false,
+    bool waitStoreDstLowPrec = false,
+    bool keepLowPrecStoreAsync = true) {
   auto* accBuf  = reinterpret_cast<__ubuf__ float*>(kUbAcc);
   auto* predBuf = reinterpret_cast<__ubuf__ float*>(kUbPred);
   auto* brcVec  = reinterpret_cast<__ubuf__ float*>(kUbBrcVec);
 
   if (waitLoadSrc) {
     wait_flag(PIPE_MTE2, PIPE_V, srcEv);
-    UnpackState16KInPlace<StateT>(hSrc, accBuf);
+    if constexpr (!IsSameType<StateT, float>::value) {
+      // Wait for previous head's last-token async 32KB MTE3 store from hSrc[0..32KB)
+      // before unpacking in16 from hSrc[32KB..64KB) -> hSrc[0..64KB).
+      if (waitStoreSrcOnFirst) {
+        wait_flag(PIPE_MTE3, PIPE_V, srcEv);
+      }
+      UnpackState16KInPlace<StateT>(hSrc, accBuf);
+    }
   }
 
   // Step 1: pred_raw = hSrc^T * k_t (hSrc is read-only; hDst MTE3 store keeps draining!)
@@ -489,9 +484,13 @@ __aicore__ inline void RunOneTokenStep(
   vmuls(deltaBuf, deltaBuf, betaVal, 2, 1, 1, 8, 8);
   pipe_barrier(PIPE_V);
 
-  // Step 3: Deferred MTE3 wait right before first write to hDst (+1.0 us extra MTE3 hiding!)
+  // Step 3: Deferred MTE3 wait right before first write to hDst (maximizes MTE3 overlap!)
   if constexpr (IsSameType<StateT, float>::value) {
     if (waitStoreDst) {
+      wait_flag(PIPE_MTE3, PIPE_V, dstEv);
+    }
+  } else {
+    if (waitStoreDstLowPrec) {
       wait_flag(PIPE_MTE3, PIPE_V, dstEv);
     }
   }
@@ -517,18 +516,16 @@ __aicore__ inline void RunOneTokenStep(
     pipe_barrier(PIPE_V);
   }
 
-  // On last token: hSrc is now dead for PIPE_V -> prefetch next head H_init into hSrc!
-  if (prefetchNextOnLast) {
-    set_flag(PIPE_V, PIPE_MTE2, srcEv);
-    wait_flag(PIPE_V, PIPE_MTE2, srcEv);
-    if constexpr (IsSameType<StateT, float>::value) {
-      wait_flag(PIPE_MTE3, PIPE_MTE2, srcEv);
-    }
-    LoadState16K<StateT>(hSrc, nextHInitGm);
-    set_flag(PIPE_MTE2, PIPE_V, srcEv);
-  }
-
   if constexpr (IsSameType<StateT, float>::value) {
+    // On last token: hSrc is now dead for PIPE_V -> prefetch next head H_init into hSrc!
+    if (prefetchNextOnLast) {
+      set_flag(PIPE_V, PIPE_MTE2, srcEv);
+      wait_flag(PIPE_V, PIPE_MTE2, srcEv);
+      wait_flag(PIPE_MTE3, PIPE_MTE2, srcEv);
+      LoadState16K<StateT>(hSrc, nextHInitGm);
+      set_flag(PIPE_MTE2, PIPE_V, srcEv);
+    }
+
     // Step 5: Immediately stream hDst checkpoint to GM (overlaps with Q readout + next token's pred!)
     set_flag(PIPE_V, PIPE_MTE3, dstEv);
     wait_flag(PIPE_V, PIPE_MTE3, dstEv);
@@ -544,12 +541,33 @@ __aicore__ inline void RunOneTokenStep(
     vconv_f322bf16r(roBf16Row, predBuf, 2, 1, 1, 4, 8);
     pipe_barrier(PIPE_V);
   } else {
-    // Step 5 (low-prec): Readout = hDst^T * q_t first while accBuf is used for MatVec,
-    // then stream hDst checkpoint to GM via 2 x 16 KB cast-and-store in accBuf (hDst stays FP32!)
+    // Step 5 (low-prec ZERO-STALL async pipeline!):
+    // hSrc (64 KB) is now DEAD for PIPE_V, while hDst (64 KB, bank-deconflicted!) holds FP32 H_t.
+    // Pack hDst -> hSrc[0..32KB) (0 bank conflict!) and issue a single coalesced 32 KB async MTE3 store.
+    // On last token with prefetchNextOnLast, MTE2 loads next head's 32 KB in16 into DISJOINT hSrc[32KB..64KB)
+    // completely in parallel with MTE3 (hSrc[0..32KB)) AND Step 6 Readout (hDst)!
+    auto* out16 = reinterpret_cast<__ubuf__ StateT*>(hSrc);
+    CastFp32ToState16K<StateT>(out16, hDst);
+    set_flag(PIPE_V, PIPE_MTE3, srcEv);
+    wait_flag(PIPE_V, PIPE_MTE3, srcEv);
+    copy_ubuf_to_gm(ssmCheckpointDstGm, out16, 0, 1, 1024, 0, 0);
+    set_flag(PIPE_MTE3, PIPE_V, srcEv);
+
+    if (prefetchNextOnLast) {
+      set_flag(PIPE_V, PIPE_MTE2, srcEv);
+      wait_flag(PIPE_V, PIPE_MTE2, srcEv);
+      LoadState16K<StateT>(hSrc, nextHInitGm);
+      set_flag(PIPE_MTE2, PIPE_V, srcEv);
+    }
+
+    // Step 6: Readout = hDst^T * q_t (overlaps 100% with MTE3 on hSrc[0..32KB) and MTE2 on hSrc[32KB..64KB)!)
     MatVec128<Fla>(predBuf, hDst, qRow, brcVec, accBuf);
     vconv_f322bf16r(roBf16Row, predBuf, 2, 1, 1, 4, 8);
     pipe_barrier(PIPE_V);
-    StoreState16KViaAcc<StateT>(ssmCheckpointDstGm, hDst, accBuf);
+
+    if (!keepLowPrecStoreAsync) {
+      wait_flag(PIPE_MTE3, PIPE_V, srcEv);
+    }
   }
 }
 
@@ -581,25 +599,29 @@ __aicore__ inline int32_t RunHeadRecurrent(
           false, true, false,
           qBaseFp32 + 0 * 128, kBaseFp32 + 0 * 128, vBaseBf16 + 0 * 128,
           headDecay[0], headBeta[0], roCache + 0 * 128,
-          ssmWriteBaseGm + 0 * ssmCpStepElems);
+          ssmWriteBaseGm + 0 * ssmCpStepElems,
+          prevHeadStoredOtherBuf, false, true);
       RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           false, false, false, nullptr,
           false, true, false,
           qBaseFp32 + 1 * 128, kBaseFp32 + 1 * 128, vBaseBf16 + 1 * 128,
           headDecay[1], headBeta[1], roCache + 1 * 128,
-          ssmWriteBaseGm + 1 * ssmCpStepElems);
+          ssmWriteBaseGm + 1 * ssmCpStepElems,
+          false, true, true);
       RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           false, true, false, nullptr,
           hasNextHead || nextIsNewGroup, false, false,
           qBaseFp32 + 2 * 128, kBaseFp32 + 2 * 128, vBaseBf16 + 2 * 128,
           headDecay[2], headBeta[2], roCache + 2 * 128,
-          ssmWriteBaseGm + 2 * ssmCpStepElems);
+          ssmWriteBaseGm + 2 * ssmCpStepElems,
+          false, true, true);
       RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           false, true, hasNextHead, nextHInitGm,
           false, hasNextHead, nextIsNewGroup,
           qBaseFp32 + 3 * 128, kBaseFp32 + 3 * 128, vBaseBf16 + 3 * 128,
           headDecay[3], headBeta[3], roCache + 3 * 128,
-          ssmWriteBaseGm + 3 * ssmCpStepElems);
+          ssmWriteBaseGm + 3 * ssmCpStepElems,
+          false, true, hasNextHead);
       return 1;
     } else {
       RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
@@ -607,25 +629,29 @@ __aicore__ inline int32_t RunHeadRecurrent(
           false, true, false,
           qBaseFp32 + 0 * 128, kBaseFp32 + 0 * 128, vBaseBf16 + 0 * 128,
           headDecay[0], headBeta[0], roCache + 0 * 128,
-          ssmWriteBaseGm + 0 * ssmCpStepElems);
+          ssmWriteBaseGm + 0 * ssmCpStepElems,
+          prevHeadStoredOtherBuf, false, true);
       RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           false, false, false, nullptr,
           false, true, false,
           qBaseFp32 + 1 * 128, kBaseFp32 + 1 * 128, vBaseBf16 + 1 * 128,
           headDecay[1], headBeta[1], roCache + 1 * 128,
-          ssmWriteBaseGm + 1 * ssmCpStepElems);
+          ssmWriteBaseGm + 1 * ssmCpStepElems,
+          false, true, true);
       RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           false, true, false, nullptr,
           hasNextHead || nextIsNewGroup, false, false,
           qBaseFp32 + 2 * 128, kBaseFp32 + 2 * 128, vBaseBf16 + 2 * 128,
           headDecay[2], headBeta[2], roCache + 2 * 128,
-          ssmWriteBaseGm + 2 * ssmCpStepElems);
+          ssmWriteBaseGm + 2 * ssmCpStepElems,
+          false, true, true);
       RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           false, true, hasNextHead, nextHInitGm,
           false, hasNextHead, nextIsNewGroup,
           qBaseFp32 + 3 * 128, kBaseFp32 + 3 * 128, vBaseBf16 + 3 * 128,
           headDecay[3], headBeta[3], roCache + 3 * 128,
-          ssmWriteBaseGm + 3 * ssmCpStepElems);
+          ssmWriteBaseGm + 3 * ssmCpStepElems,
+          false, true, hasNextHead);
       return 0;
     }
   } else {
@@ -639,6 +665,9 @@ __aicore__ inline int32_t RunHeadRecurrent(
       const bool sigMte2 = isSecLast && (hasNextHead || nextIsNewGroup);
       const bool sigLastMte2 = isLast && nextIsNewGroup;
       const bool sigV = (!isLast && !isSecLast) || (isLast && hasNextHead);
+      const bool waitSrcFirstLP = (t == 0) && prevHeadStoredOtherBuf;
+      const bool waitDstLP = (t >= 1);
+      const bool keepAsyncLP = (!isLast) || hasNextHead;
 
       if (srcBuf == 0) {
         RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
@@ -646,14 +675,16 @@ __aicore__ inline int32_t RunHeadRecurrent(
             sigMte2, sigV, sigLastMte2,
             qBaseFp32 + t * 128, kBaseFp32 + t * 128, vBaseBf16 + t * 128,
             headDecay[t], headBeta[t], roCache + t * 128,
-            ssmWriteBaseGm + static_cast<int64_t>(t) * ssmCpStepElems);
+            ssmWriteBaseGm + static_cast<int64_t>(t) * ssmCpStepElems,
+            waitSrcFirstLP, waitDstLP, keepAsyncLP);
       } else {
         RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
             waitLoad, waitStore, prefNext, nextHInitGm,
             sigMte2, sigV, sigLastMte2,
             qBaseFp32 + t * 128, kBaseFp32 + t * 128, vBaseBf16 + t * 128,
             headDecay[t], headBeta[t], roCache + t * 128,
-            ssmWriteBaseGm + static_cast<int64_t>(t) * ssmCpStepElems);
+            ssmWriteBaseGm + static_cast<int64_t>(t) * ssmCpStepElems,
+            waitSrcFirstLP, waitDstLP, keepAsyncLP);
       }
     }
     return initBuf ^ ((S - 1) & 1);
