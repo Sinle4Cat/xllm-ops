@@ -30,6 +30,7 @@ ACL_UINT8 = 4
 ACL_INT64 = 9
 ACL_BF16 = 27
 ACL_FORMAT_ND = 2
+ACL_FORMAT_FRACTAL_NZ = 29
 
 AR_PEER_STRIDE_BYTES = 4227072   # 4 MiB data + 32 KiB flags
 AG_PEER_STRIDE_BYTES = 33562624  # 32 MiB data + 8 KiB flags
@@ -147,20 +148,39 @@ class AclnnRunner:
         assert ptr, f"aclCreateTensor failed for shape={shape}, dtype={t.dtype}"
         return ctypes.c_void_p(ptr)
 
-    def make_raw_tensor(self, shape: Sequence[int], acl_dtype: int, data_ptr: int) -> ctypes.c_void_p:
+    def make_raw_tensor(
+        self,
+        shape: Sequence[int],
+        acl_dtype: int,
+        data_ptr: int,
+        acl_format: int = ACL_FORMAT_ND,
+        storage_shape: Optional[Sequence[int]] = None,
+    ) -> ctypes.c_void_p:
         ndim = len(shape)
         strides = [1] * ndim
         for i in range(ndim - 2, -1, -1):
             strides[i] = strides[i + 1] * shape[i + 1]
         c_shape = (ctypes.c_int64 * ndim)(*shape)
         c_stride = (ctypes.c_int64 * ndim)(*strides)
+        s_shape = list(storage_shape) if storage_shape is not None else list(shape)
+        c_sshape = (ctypes.c_int64 * len(s_shape))(*s_shape)
         ptr = self.libnnopbase.aclCreateTensor(
             c_shape, ndim, acl_dtype,
-            c_stride, 0, ACL_FORMAT_ND,
-            c_shape, ndim, ctypes.c_void_p(data_ptr),
+            c_stride, 0, acl_format,
+            c_sshape, len(s_shape), ctypes.c_void_p(data_ptr),
         )
-        assert ptr, f"aclCreateTensor failed for raw shape={shape}"
+        assert ptr, f"aclCreateTensor failed for raw shape={shape}, storage={s_shape}, fmt={acl_format}"
         return ctypes.c_void_p(ptr)
+
+    def make_nz_tensor(self, t_nz: torch.Tensor, use_4d_storage: bool = False) -> ctypes.c_void_p:
+        """Wrap a 3D [E, D1, D2] FRACTAL_NZ tensor with explicit 5D/4D physical NZ storage shape."""
+        assert t_nz.ndim == 3 and (t_nz.shape[1] % 16 == 0) and (t_nz.shape[2] % 16 == 0)
+        e, d1, d2 = int(t_nz.shape[0]), int(t_nz.shape[1]), int(t_nz.shape[2])
+        s_shape = [e, d2 // 16, d1, 16] if use_4d_storage else [e, d2 // 16, d1 // 16, 16, 16]
+        return self.make_raw_tensor(
+            [e, d1, d2], self._dtype_to_acl(t_nz.dtype), t_nz.data_ptr(),
+            acl_format=ACL_FORMAT_FRACTAL_NZ, storage_shape=s_shape,
+        )
 
     def destroy_tensors(self, ptrs: Sequence[ctypes.c_void_p]) -> None:
         for p in ptrs:
@@ -639,57 +659,200 @@ def check_cascade_flash_decode(runner: AclnnRunner, dev: torch.device):
 
 
 def check_fused_moe_decode(runner: AclnnRunner, dev: torch.device):
-    print("Checking aclnnXllmFusedMoeDecode (EP2 ND_NT odd T=3 + B01/B05/B06/B07/B13 contracts) ...")
-    # Odd T=3 tests B07 DataCopyPad exact byte transfer (M=24 bf16 = 48B, not 32B-aligned!)
+    print("Checking aclnnXllmFusedMoeDecode (EP2 Key2 NZ_NT / Key3 ND_NT / Key4 NZ_NN + contracts) ...")
     torch.npu.empty_cache()
-    T = 3
     torch.manual_seed(123)
+    # Build BF16 weights on CPU first to avoid a temporary 1 GiB FP32 NPU buffer on busy cards;
+    # scale weights so output magnitude (~1.0) is well above atol and all-zero output cannot pass.
+    w13_nk_cpu = (torch.randn((128, 1024, 2048), dtype=torch.float32) * 0.08).to(torch.bfloat16).contiguous()
+    w2_nk_cpu = (torch.randn((128, 2048, 512), dtype=torch.float32) * 0.08).to(torch.bfloat16).contiguous()
+    w13_kn_cpu = w13_nk_cpu.transpose(1, 2).contiguous()  # [128, 2048, 1024]
+    w2_kn_cpu = w2_nk_cpu.transpose(1, 2).contiguous()    # [128, 512, 2048]
+    w13_f = w13_nk_cpu.float()
+    w2_f = w2_nk_cpu.float()
+
+    def _moe_ref(h_f, ids_c, w_f, ep_start, ep_end, sh_f=None, gw_f=None):
+        T_loc = h_f.shape[0]
+        ref = torch.zeros((T_loc, 2048), dtype=torch.float32)
+        for t in range(T_loc):
+            for k in range(8):
+                e = int(ids_c[t, k].item())
+                if ep_start <= e < ep_end:
+                    le = e - ep_start
+                    gu = h_f[t] @ w13_f[le].T
+                    act = torch.nn.functional.silu(gu[:512]) * gu[512:]
+                    ref[t] += (act @ w2_f[le].T) * w_f[t, k].item()
+            if sh_f is not None:
+                if gw_f is not None:
+                    g = torch.sigmoid((h_f[t] * gw_f[0]).sum())
+                    ref[t] += sh_f[t] * g
+                else:
+                    ref[t] += sh_f[t]
+        return ref
+
+    # 1. Key 3 (EP2 ND_NT): odd T=3 (B07 DataCopyPad 48B)
+    T = 3
     hidden = torch.randn((T, 2048), dtype=torch.bfloat16, device=dev) * 0.5
     topk_ids = torch.randint(0, 128, (T, 8), dtype=torch.int32, device=dev)
     topk_w = torch.softmax(torch.randn((T, 8), dtype=torch.float32, device=dev), dim=-1).to(torch.bfloat16)
-    # Build BF16 weights on CPU first to avoid a temporary 1 GiB FP32 NPU buffer on busy cards;
-    # scale weights so output magnitude (~1.0) is well above atol and all-zero output cannot pass.
-    w13_cpu = (torch.randn((128, 1024, 2048), dtype=torch.float32) * 0.08).to(torch.bfloat16).contiguous()
-    w2_cpu = (torch.randn((128, 2048, 512), dtype=torch.float32) * 0.08).to(torch.bfloat16).contiguous()
-    w13 = w13_cpu.to(dev)
-    w2 = w2_cpu.to(dev)
+    w13_nd = w13_nk_cpu.to(dev)
+    w2_nd = w2_nk_cpu.to(dev)
     out = torch.empty((T, 2048), dtype=torch.bfloat16, device=dev)
-
     runner.call("aclnnXllmFusedMoeDecode", [
-        ("t", hidden), ("t", topk_ids), ("t", topk_w), ("t", w13), ("t", w2),
+        ("t", hidden), ("t", topk_ids), ("t", topk_w), ("t", w13_nd), ("t", w2_nd),
         ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out),
     ])
     torch.npu.synchronize()
+    ref3 = _moe_ref(hidden.float().cpu(), topk_ids.cpu(), topk_w.float().cpu(), 0, 128)
+    assert ref3.abs().max().item() > 0.2, f"FusedMoE reference magnitude too small: {ref3.abs().max().item()}"
+    assert_close_bf16(out, ref3, "FusedMoeDecode(Key3 EP2 ND_NT T=3)", atol=5e-2, rtol=5e-2)
 
-    h_f = hidden.float().cpu()
-    ids_c = topk_ids.cpu()
-    w_f = topk_w.float().cpu()
-    w13_f = w13_cpu.float()
-    w2_f = w2_cpu.float()
-    ref = torch.zeros((T, 2048), dtype=torch.float32)
-    for t in range(T):
-        for k in range(8):
-            e = int(ids_c[t, k].item())
-            if 0 <= e < 128:
-                gu = h_f[t] @ w13_f[e].T
-                act = torch.nn.functional.silu(gu[:512]) * gu[512:]
-                y_e = act @ w2_f[e].T
-                ref[t] += y_e * w_f[t, k].item()
-    assert ref.abs().max().item() > 0.2, f"FusedMoE reference magnitude too small: {ref.abs().max().item()}"
-    assert_close_bf16(out, ref, "FusedMoeDecode(EP2 ND_NT T=3)", atol=5e-2, rtol=5e-2)
+    # 2. Key 2 (EP2 FRACTAL_NZ_NT): T=3 against identical golden
+    w13_nz_nt = torch_npu.npu_format_cast(w13_nd, ACL_FORMAT_FRACTAL_NZ)
+    w2_nz_nt = torch_npu.npu_format_cast(w2_nd, ACL_FORMAT_FRACTAL_NZ)
+    w13_nz_nt_raw = runner.make_nz_tensor(w13_nz_nt)
+    w2_nz_nt_raw = runner.make_nz_tensor(w2_nz_nt)
+    out_k2 = torch.empty((T, 2048), dtype=torch.bfloat16, device=dev)
+    try:
+        runner.call("aclnnXllmFusedMoeDecode", [
+            ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_nz_nt_raw), ("raw", w2_nz_nt_raw),
+            ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out_k2),
+        ])
+        torch.npu.synchronize()
+        assert_close_bf16(out_k2, ref3, "FusedMoeDecode(Key2 EP2 NZ_NT T=3)", atol=5e-2, rtol=5e-2)
+    finally:
+        runner.destroy_tensors([w13_nz_nt_raw, w2_nz_nt_raw])
+    del w13_nd, w2_nd, w13_nz_nt, w2_nz_nt
+    torch.npu.empty_cache()
 
-    # B01 P0 negative: w13 has 128 experts, epEnd=256 MUST fail
-    runner.call("aclnnXllmFusedMoeDecode", [
-        ("t", hidden), ("t", topk_ids), ("t", topk_w), ("t", w13), ("t", w2),
-        ("t", None), ("t", None), ("i64", 0), ("i64", 256), ("t", out),
-    ], expect_fail=True)
-    # B13 negative: shared_gate_w without shared_out MUST fail
-    gw = torch.randn((1, 2048), dtype=torch.bfloat16, device=dev)
-    runner.call("aclnnXllmFusedMoeDecode", [
-        ("t", hidden), ("t", topk_ids), ("t", topk_w), ("t", w13), ("t", w2),
-        ("t", None), ("t", gw), ("i64", 0), ("i64", 128), ("t", out),
-    ], expect_fail=True)
-    print("  [PASS] FusedMoeDecode EP2 accuracy & B01/B13 negative contracts")
+    # 3. Key 4 (EP2 FRACTAL_NZ_NN): covers BOTH regimes (T=1/3 nMTiles<12 AND T=16/64 nMTiles>=12 N256),
+    #    5D & 4D NZ storage descriptors, rank-1 slice ep=[128,256) with remote experts, and shared_out+shared_gate_w!
+    w13_kn_dev = w13_kn_cpu.to(dev)
+    w2_kn_dev = w2_kn_cpu.to(dev)
+    w13_nz_nn = torch_npu.npu_format_cast(w13_kn_dev, ACL_FORMAT_FRACTAL_NZ)
+    w2_nz_nn = torch_npu.npu_format_cast(w2_kn_dev, ACL_FORMAT_FRACTAL_NZ)
+    del w13_kn_dev, w2_kn_dev
+    w13_k4_5d = runner.make_nz_tensor(w13_nz_nn, use_4d_storage=False)
+    w2_k4_5d = runner.make_nz_tensor(w2_nz_nn, use_4d_storage=False)
+    w13_k4_4d = runner.make_nz_tensor(w13_nz_nn, use_4d_storage=True)
+    w2_k4_4d = runner.make_nz_tensor(w2_nz_nn, use_4d_storage=True)
+    try:
+        # 3a. T=3 (small-batch RunStage1AicEp2 / RunStage2AicEp2, 5D NZ) against exact same ref3
+        out_k4 = torch.empty((T, 2048), dtype=torch.bfloat16, device=dev)
+        runner.call("aclnnXllmFusedMoeDecode", [
+            ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_k4_5d), ("raw", w2_k4_5d),
+            ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out_k4),
+        ])
+        torch.npu.synchronize()
+        assert_close_bf16(out_k4, ref3, "FusedMoeDecode(Key4 EP2 NZ_NN T=3 5D)", atol=5e-2, rtol=5e-2)
+
+        # 3b. T=1 (single-token reuse path, 4D NZ storage)
+        h1 = hidden[:1].contiguous()
+        ids1 = torch.tensor([[0, 7, 15, 31, 64, 95, 111, 127]], dtype=torch.int32, device=dev)
+        w1 = topk_w[:1].contiguous()
+        out1 = torch.empty((1, 2048), dtype=torch.bfloat16, device=dev)
+        runner.call("aclnnXllmFusedMoeDecode", [
+            ("t", h1), ("t", ids1), ("t", w1), ("raw", w13_k4_4d), ("raw", w2_k4_4d),
+            ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out1),
+        ])
+        torch.npu.synchronize()
+        ref1 = _moe_ref(h1.float().cpu(), ids1.cpu(), w1.float().cpu(), 0, 128)
+        assert_close_bf16(out1, ref1, "FusedMoeDecode(Key4 EP2 NZ_NN T=1 4D)", atol=5e-2, rtol=5e-2)
+
+        # 3c. T=16 (C16 Non-MTP, hits N256 8KB-burst path! + ep=[128,256) with remote experts + shared_gate)
+        for T_big in (16, 64):
+            torch.manual_seed(400 + T_big)
+            hb = torch.randn((T_big, 2048), dtype=torch.bfloat16, device=dev) * 0.5
+            # Mix local [128..255] and remote [0..127] experts across tokens
+            idsb = torch.randint(0, 256, (T_big, 8), dtype=torch.int32, device=dev)
+            wb = torch.softmax(torch.randn((T_big, 8), dtype=torch.float32, device=dev), dim=-1).to(torch.bfloat16)
+            shb = torch.randn((T_big, 2048), dtype=torch.bfloat16, device=dev) * 0.25
+            gwb = torch.randn((1, 2048), dtype=torch.bfloat16, device=dev) * 0.1
+            outb = torch.empty((T_big, 2048), dtype=torch.bfloat16, device=dev)
+            runner.call("aclnnXllmFusedMoeDecode", [
+                ("t", hb), ("t", idsb), ("t", wb), ("raw", w13_k4_5d), ("raw", w2_k4_5d),
+                ("t", shb), ("t", gwb), ("i64", 128), ("i64", 256), ("t", outb),
+            ])
+            torch.npu.synchronize()
+            refb = _moe_ref(hb.float().cpu(), idsb.cpu(), wb.float().cpu(), 128, 256, shb.float().cpu(), gwb.float().cpu())
+            assert_close_bf16(outb, refb, f"FusedMoeDecode(Key4 EP2 NZ_NN T={T_big} N256+SharedGate)", atol=6e-2, rtol=5e-2)
+
+        # 4. Negative contracts (B01/B06/B13 + Key4 layout/packing guards)
+        # B01: 128 experts with epEnd=256 (epEnd-epStart=256 != 128) MUST fail
+        runner.call("aclnnXllmFusedMoeDecode", [
+            ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_k4_5d), ("raw", w2_k4_5d),
+            ("t", None), ("t", None), ("i64", 0), ("i64", 256), ("t", out_k4),
+        ], expect_fail=True)
+        # B13: shared_gate_w without shared_out MUST fail
+        gw = torch.randn((1, 2048), dtype=torch.bfloat16, device=dev)
+        runner.call("aclnnXllmFusedMoeDecode", [
+            ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_k4_5d), ("raw", w2_k4_5d),
+            ("t", None), ("t", gw), ("i64", 0), ("i64", 128), ("t", out_k4),
+        ], expect_fail=True)
+        # Key4 negative: invalid FRACTAL_NZ shape [128, 1024, 1024] MUST fail
+        w13_bad_nz = runner.make_raw_tensor(
+            [128, 1024, 1024], ACL_BF16, w13_nz_nn.data_ptr(),
+            acl_format=ACL_FORMAT_FRACTAL_NZ, storage_shape=[128, 64, 64, 16, 16],
+        )
+        # Key4 negative: ND format with NN shape [128, 2048, 1024] MUST fail
+        w13_nd_nn = runner.make_raw_tensor([128, 2048, 1024], ACL_BF16, w13_nz_nn.data_ptr(), acl_format=ACL_FORMAT_ND)
+        w2_nd_nn = runner.make_raw_tensor([128, 512, 2048], ACL_BF16, w2_nz_nn.data_ptr(), acl_format=ACL_FORMAT_ND)
+        # Key4 negative: mixed w13(NZ_NN) + w2(NZ_NT) MUST fail
+        w2_mix_nt = runner.make_raw_tensor(
+            [128, 2048, 512], ACL_BF16, w2_nz_nn.data_ptr(),
+            acl_format=ACL_FORMAT_FRACTAL_NZ, storage_shape=[128, 32, 128, 16, 16],
+        )
+        try:
+            runner.call("aclnnXllmFusedMoeDecode", [
+                ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_bad_nz), ("raw", w2_k4_5d),
+                ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out_k4),
+            ], expect_fail=True)
+            runner.call("aclnnXllmFusedMoeDecode", [
+                ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_nd_nn), ("raw", w2_nd_nn),
+                ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out_k4),
+            ], expect_fail=True)
+            runner.call("aclnnXllmFusedMoeDecode", [
+                ("t", hidden), ("t", topk_ids), ("t", topk_w), ("raw", w13_k4_5d), ("raw", w2_mix_nt),
+                ("t", None), ("t", None), ("i64", 0), ("i64", 128), ("t", out_k4),
+            ], expect_fail=True)
+        finally:
+            runner.destroy_tensors([w13_bad_nz, w13_nd_nn, w2_nd_nn, w2_mix_nt])
+    finally:
+        runner.destroy_tensors([w13_k4_5d, w2_k4_5d, w13_k4_4d, w2_k4_4d])
+    del w13_nz_nn, w2_nz_nn
+    torch.npu.empty_cache()
+
+    # 5. Key 1 (EP1 FRACTAL_NZ_NN, 256 experts) non-regression verification
+    torch.manual_seed(777)
+    T1 = 4
+    h_ep1 = torch.randn((T1, 2048), dtype=torch.bfloat16, device=dev) * 0.5
+    ids_ep1 = torch.randint(0, 256, (T1, 8), dtype=torch.int32, device=dev)
+    w_ep1 = torch.softmax(torch.randn((T1, 8), dtype=torch.float32, device=dev), dim=-1).to(torch.bfloat16)
+    w13_ep1_cpu = (torch.randn((256, 2048, 512), dtype=torch.float32) * 0.08).to(torch.bfloat16).contiguous()
+    w2_ep1_cpu = (torch.randn((256, 256, 2048), dtype=torch.float32) * 0.08).to(torch.bfloat16).contiguous()
+    w13_ep1_nz = torch_npu.npu_format_cast(w13_ep1_cpu.to(dev), ACL_FORMAT_FRACTAL_NZ)
+    w2_ep1_nz = torch_npu.npu_format_cast(w2_ep1_cpu.to(dev), ACL_FORMAT_FRACTAL_NZ)
+    w13_k1_raw = runner.make_nz_tensor(w13_ep1_nz)
+    w2_k1_raw = runner.make_nz_tensor(w2_ep1_nz)
+    out_ep1 = torch.empty((T1, 2048), dtype=torch.bfloat16, device=dev)
+    try:
+        runner.call("aclnnXllmFusedMoeDecode", [
+            ("t", h_ep1), ("t", ids_ep1), ("t", w_ep1), ("raw", w13_k1_raw), ("raw", w2_k1_raw),
+            ("t", None), ("t", None), ("i64", 0), ("i64", 256), ("t", out_ep1),
+        ])
+        torch.npu.synchronize()
+    finally:
+        runner.destroy_tensors([w13_k1_raw, w2_k1_raw])
+    hf, idsc, wf = h_ep1.float().cpu(), ids_ep1.cpu(), w_ep1.float().cpu()
+    ref_ep1 = torch.zeros((T1, 2048), dtype=torch.float32)
+    for ti in range(T1):
+        for ki in range(8):
+            e = int(idsc[ti, ki].item())
+            gu = hf[ti] @ w13_ep1_cpu[e].float()
+            act = torch.nn.functional.silu(gu[:256]) * gu[256:]
+            ref_ep1[ti] += (act @ w2_ep1_cpu[e].float()) * wf[ti, ki].item()
+    assert_close_bf16(out_ep1, ref_ep1, "FusedMoeDecode(Key1 EP1 NZ_NN T=4)", atol=5e-2, rtol=5e-2)
+    print("  [PASS] FusedMoeDecode Key1(EP1 NZ_NN)/Key2(EP2 NZ_NT)/Key3(EP2 ND_NT)/Key4(EP2 NZ_NN) + all negative contracts!")
 
 
 def check_p2p_host_contracts(runner: AclnnRunner, dev: torch.device):

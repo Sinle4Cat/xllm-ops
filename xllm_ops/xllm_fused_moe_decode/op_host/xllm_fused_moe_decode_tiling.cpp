@@ -26,6 +26,25 @@ inline ge::graphStatus RejectFusedMoe(const char* msg) {
     std::fprintf(stderr, "XllmFusedMoeDecode: %s\n", msg);
     return ge::GRAPH_FAILED;
 }
+inline bool CheckFractalNzStorage(const gert::Shape& stor, int64_t E, int64_t D1, int64_t D2) {
+    const size_t nd = stor.GetDimNum();
+    if (nd == 3U) {
+        // CANN ACLNN Nnopbase passes viewDims as GetStorageShape() while preserving FORMAT_FRACTAL_NZ.
+        return stor.GetDim(0) == E && stor.GetDim(1) == D1 && stor.GetDim(2) == D2;
+    }
+    if (nd == 5U) {
+        const bool bf16Nz = (stor.GetDim(0) == E && stor.GetDim(1) == D2 / 16 &&
+                             stor.GetDim(2) == D1 / 16 && stor.GetDim(3) == 16 && stor.GetDim(4) == 16);
+        const bool xllmNz = (stor.GetDim(0) == E && stor.GetDim(1) == D2 / 32 &&
+                             stor.GetDim(2) == D1 / 16 && stor.GetDim(3) == 16 && stor.GetDim(4) == 32);
+        return bf16Nz || xllmNz;
+    }
+    if (nd == 4U) {
+        return stor.GetDim(0) == E && stor.GetDim(1) == D2 / 16 &&
+               stor.GetDim(2) == D1 && stor.GetDim(3) == 16;
+    }
+    return false;
+}
 } // namespace
 
 namespace optiling {
@@ -105,61 +124,50 @@ static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context
         return RejectFusedMoe("EP1 (256 experts) requires FRACTAL_NZ weights (ND unsupported on Key1)");
     }
 
-    // Validate weight matrix dimensions for the selected layout
+    // Validate weight matrix dimensions for the selected layout and pick TilingKey:
+    //   Key 1: EP1 FRACTAL_NZ_NN  (w13 [256,2048,512],  w2 [256,256,2048])
+    //   Key 2: EP2 FRACTAL_NZ_NT  (w13 [128,1024,2048], w2 [128,2048,512])
+    //   Key 3: EP2 ND_NT          (w13 [128,1024,2048], w2 [128,2048,512])
+    //   Key 4: EP2 FRACTAL_NZ_NN  (w13 [128,2048,1024], w2 [128,512,2048])
+    uint64_t tilingKey = 1ULL;
     if (!isEp2) {
-        // EP1 NZ_NN (Key1): requires logical w13 [256, 2048, 512], w2 [256, 256, 2048]
-        // and explicit 4D/5D physical FRACTAL_NZ_NN storage ([256, N1=32, K1=128, 16, 16] / [256, N1=128, K1=16, 16, 16])
+        // EP1 NZ_NN (Key1): logical w13 [256, 2048, 512], w2 [256, 256, 2048], FORMAT_FRACTAL_NZ
         if (w13Orig.GetDim(1) != 2048 || w13Orig.GetDim(2) != 512 ||
             w2Orig.GetDim(1) != 256 || w2Orig.GetDim(2) != 2048) {
             return RejectFusedMoe("EP1 requires w13 [256,2048,512] and w2 [256,256,2048]");
         }
-        const auto& w13Stor = w13Shape->GetStorageShape();
-        const auto& w2Stor = w2Shape->GetStorageShape();
-        const bool w13NzOk =
-            (w13Stor.GetDimNum() == 5U && w13Stor.GetDim(0) == 256 &&
-             w13Stor.GetDim(1) == 32 && w13Stor.GetDim(2) == 128 &&
-             w13Stor.GetDim(3) == 16 && w13Stor.GetDim(4) == 16) ||
-            (w13Stor.GetDimNum() == 4U && w13Stor.GetDim(0) == 256 &&
-             w13Stor.GetDim(1) == 32 && w13Stor.GetDim(2) == 2048 && w13Stor.GetDim(3) == 16);
-        const bool w2NzOk =
-            (w2Stor.GetDimNum() == 5U && w2Stor.GetDim(0) == 256 &&
-             w2Stor.GetDim(1) == 128 && w2Stor.GetDim(2) == 16 &&
-             w2Stor.GetDim(3) == 16 && w2Stor.GetDim(4) == 16) ||
-            (w2Stor.GetDimNum() == 4U && w2Stor.GetDim(0) == 256 &&
-             w2Stor.GetDim(1) == 128 && w2Stor.GetDim(2) == 256 && w2Stor.GetDim(3) == 16);
-        if (!w13NzOk || !w2NzOk) {
-            return RejectFusedMoe("EP1 NZ_NN physical FRACTAL_NZ packing mismatch (require 4D/5D NZ storage)");
+        if (!CheckFractalNzStorage(w13Shape->GetStorageShape(), 256, 2048, 512) ||
+            !CheckFractalNzStorage(w2Shape->GetStorageShape(), 256, 256, 2048)) {
+            return RejectFusedMoe("EP1 NZ_NN physical FRACTAL_NZ storage shape mismatch");
         }
+        tilingKey = 1ULL;
     } else if (w13IsNd) {
-        // EP2 ND_NT (Key3): w13 [128, 1024, 2048], w2 [128, 2048, 512]
+        // EP2 ND_NT (Key3): w13 [128, 1024, 2048], w2 [128, 2048, 512], FORMAT_ND
         if (w13Orig.GetDim(1) != 1024 || w13Orig.GetDim(2) != 2048 ||
             w2Orig.GetDim(1) != 2048 || w2Orig.GetDim(2) != 512) {
             return RejectFusedMoe("EP2 ND_NT requires w13 [128,1024,2048] and w2 [128,2048,512]");
         }
+        tilingKey = 3ULL;
+    } else if (w13Orig.GetDim(1) == 2048 && w13Orig.GetDim(2) == 1024 &&
+               w2Orig.GetDim(1) == 512 && w2Orig.GetDim(2) == 2048) {
+        // EP2 NZ_NN (Key4): logical w13 [128, 2048, 1024], w2 [128, 512, 2048], FORMAT_FRACTAL_NZ
+        if (!CheckFractalNzStorage(w13Shape->GetStorageShape(), 128, 2048, 1024) ||
+            !CheckFractalNzStorage(w2Shape->GetStorageShape(), 128, 512, 2048)) {
+            return RejectFusedMoe("EP2 NZ_NN physical FRACTAL_NZ storage shape mismatch");
+        }
+        tilingKey = 4ULL;
+    } else if (w13Orig.GetDim(1) == 1024 && w13Orig.GetDim(2) == 2048 &&
+               w2Orig.GetDim(1) == 2048 && w2Orig.GetDim(2) == 512) {
+        // EP2 NZ_NT (Key2): logical w13 [128, 1024, 2048], w2 [128, 2048, 512], FORMAT_FRACTAL_NZ
+        if (!CheckFractalNzStorage(w13Shape->GetStorageShape(), 128, 1024, 2048) ||
+            !CheckFractalNzStorage(w2Shape->GetStorageShape(), 128, 2048, 512)) {
+            return RejectFusedMoe("EP2 NZ_NT physical FRACTAL_NZ storage shape mismatch");
+        }
+        tilingKey = 2ULL;
     } else {
-        // EP2 NZ_NT (Key2): requires logical [128, 1024, 2048] / [128, 2048, 512]
-        // and explicit 4D/5D physical FRACTAL_NZ storage ([128, K1=128, N1=64, 16, 16] / [128, K1=32, N1=128, 16, 16])
-        if (w13Orig.GetDim(1) != 1024 || w13Orig.GetDim(2) != 2048 ||
-            w2Orig.GetDim(1) != 2048 || w2Orig.GetDim(2) != 512) {
-            return RejectFusedMoe("EP2 NZ_NT requires logical w13 [128,1024,2048] and w2 [128,2048,512]");
-        }
-        const auto& w13Stor = w13Shape->GetStorageShape();
-        const auto& w2Stor = w2Shape->GetStorageShape();
-        const bool w13NzOk =
-            (w13Stor.GetDimNum() == 5U && w13Stor.GetDim(0) == 128 &&
-             w13Stor.GetDim(1) == 128 && w13Stor.GetDim(2) == 64 &&
-             w13Stor.GetDim(3) == 16 && w13Stor.GetDim(4) == 16) ||
-            (w13Stor.GetDimNum() == 4U && w13Stor.GetDim(0) == 128 &&
-             w13Stor.GetDim(1) == 128 && w13Stor.GetDim(2) == 1024 && w13Stor.GetDim(3) == 16);
-        const bool w2NzOk =
-            (w2Stor.GetDimNum() == 5U && w2Stor.GetDim(0) == 128 &&
-             w2Stor.GetDim(1) == 32 && w2Stor.GetDim(2) == 128 &&
-             w2Stor.GetDim(3) == 16 && w2Stor.GetDim(4) == 16) ||
-            (w2Stor.GetDimNum() == 4U && w2Stor.GetDim(0) == 128 &&
-             w2Stor.GetDim(1) == 32 && w2Stor.GetDim(2) == 2048 && w2Stor.GetDim(3) == 16);
-        if (!w13NzOk || !w2NzOk) {
-            return RejectFusedMoe("EP2 NZ_NT physical FRACTAL_NZ packing mismatch (require 4D/5D NZ storage)");
-        }
+        return RejectFusedMoe(
+            "EP2 FRACTAL_NZ requires NZ_NT ([128,1024,2048]/[128,2048,512]) "
+            "or NZ_NN ([128,2048,1024]/[128,512,2048])");
     }
 
     const bool hasSharedOpt = (context->GetOptionalInputDesc(5) != nullptr);
@@ -227,7 +235,7 @@ static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context
     if (ws == nullptr) return RejectFusedMoe("null workspace pointer");
     ws[0] = static_cast<size_t>(off) + sysWs;
 
-    context->SetTilingKey(isEp2 ? (w13IsNd ? 3ULL : 2ULL) : 1ULL);
+    context->SetTilingKey(tilingKey);
     context->SetBlockDim(numAic);
     return ge::GRAPH_SUCCESS;
 }

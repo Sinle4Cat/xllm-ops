@@ -643,11 +643,20 @@ private:
 };
 
 // ============================================================================
-// Template 2: EP=2 (E_local=128, kInter=512, kW13N=1024, FRACTAL_NZ_NT weights!)
-// Reads FRACTAL_NZ of [128, N, K] = [128, K/16, N, 16] directly (zero copy,
-// shares exact weights with FRACTAL_NZ_NT GroupedMatmul for large batches!)
+// Template 2: EP=2 (E_local=128, kInter=512, kW13N=1024)
+// Supports 3 zero-copy weight layouts via compile-time Ep2WeightLayout:
+//   - kNzNt (TilingKey=2): logical [128, N, K] FRACTAL_NZ ([128, K/16, N, 16])
+//   - kNdNt (TilingKey=3): logical [128, N, K] ND
+//   - kNzNn (TilingKey=4): logical [128, K, N] FRACTAL_NZ ([128, N/16, K, 16]),
+//     zero-copy shared directly with aclnnGroupedMatmulWeightNz (NZ_NN)!
 // ============================================================================
-template <bool IS_ND_NT = false>
+enum class Ep2WeightLayout : uint32_t {
+    kNzNt = 0U,
+    kNdNt = 1U,
+    kNzNn = 2U,
+};
+
+template <Ep2WeightLayout LAYOUT = Ep2WeightLayout::kNzNt>
 class XllmFusedMoeDecodeKernelEp2 {
 public:
     __aicore__ inline XllmFusedMoeDecodeKernelEp2() {}
@@ -829,14 +838,30 @@ private:
         PipeBarrier<PIPE_MTE1>();
     }
 
-    // Load B [128, nSub] from FRACTAL_NZ_NT in L1 ([K1_chunk, nSub/16, 16_n, 16_k]) directly into L0B!
-    // Each 16x16 fractal in FRACTAL_NZ([N, K]) is ALREADY [16_n, 16_k], matching L0B native ZN layout!
-    __aicore__ inline void LoadB128xN_NzNt(
+    // Load B [128, nSub] from L1 into L0B:
+    //   - kNzNt / kNdNt: L1 is [K1_chunk, nSub/16, 16_n, 16_k] (native L0B ZN) -> LoadData2D
+    //   - kNzNn:         L1 is [nSub/16, kLoad/16, 16_k, 16_n] (FRACTAL_NZ_NN) -> LoadData3D(enTranspose=1)
+    __aicore__ inline void LoadB128xN_Ep2(
         const LocalTensor<bfloat16_t>& dstL0B,
         const LocalTensor<bfloat16_t>& srcBL1,
-        uint32_t k1Offset, uint32_t nSub)
+        uint32_t k1Offset, uint32_t kLoad, uint32_t nSub)
     {
-        // srcBL1 layout: [K1_chunk, nSub/16, 16_n, 16_k], 256 bf16 per fractal
+        if constexpr (LAYOUT == Ep2WeightLayout::kNzNn) {
+            LoadData3DParamsV2<bfloat16_t> p;
+            p.l1H = static_cast<uint16_t>(kLoad / 16U);
+            p.l1W = 16; p.padList[0] = 0; p.padList[1] = 0; p.padList[2] = 0; p.padList[3] = 0;
+            p.kExtension = static_cast<uint16_t>(nSub);
+            p.mExtension = static_cast<uint16_t>(kKSub);
+            p.kStartPt = 0; p.mStartPt = static_cast<uint16_t>(k1Offset * 16U);
+            p.strideW = 1; p.strideH = 1; p.filterW = 1; p.filterH = 1;
+            p.dilationFilterW = 1; p.dilationFilterH = 1;
+            p.enTranspose = 1; p.fMatrixCtrl = 0;
+            p.channelSize = static_cast<uint16_t>(nSub);
+            PipeBarrier<PIPE_MTE1>();
+            LoadData(dstL0B, srcBL1, p);
+            PipeBarrier<PIPE_MTE1>();
+            return;
+        }
         const uint32_t n1 = nSub >> 4;
         const uint32_t startFractal = k1Offset * n1;
         LoadData2DParams p;
@@ -850,13 +875,27 @@ private:
         PipeBarrier<PIPE_MTE1>();
     }
 
-    // Prefetch half of K (K_half=1024 -> 64 K1 blocks) x nSub=64 from w13 [128, K1=128, N=1024, 16]
-    // 64 * 64 * 16 = 65536 bf16 = 128 KB (2 KB contiguous burst per K1 block!)
-    __aicore__ inline void PrefetchW13Half_NzNt(
+    // Prefetch half of K (K_half=1024 -> 64 K1 blocks) x nSub=64 = 65536 bf16 (128 KB):
+    //   - kNzNn: w13 [128, N1=64, K=2048, 16] -> 4 x 32 KB contiguous bursts!
+    //   - kNzNt: w13 [128, K1=128, N=1024, 16] -> 64 x 2 KB bursts
+    //   - kNdNt: w13 [128, N=1024, K=2048] ND  -> Nd2Nz
+    __aicore__ inline void PrefetchW13Half_Ep2(
         const LocalTensor<bfloat16_t>& dstBL1,
         uint32_t expId, uint32_t ic, uint32_t kh)
     {
-        if constexpr (IS_ND_NT) {
+        if constexpr (LAYOUT == Ep2WeightLayout::kNzNn) {
+            const uint64_t expBase = static_cast<uint64_t>(expId) * (kH * kW13NEp2);
+            const uint64_t nBase   = static_cast<uint64_t>(ic) * (4ULL * kH * 16ULL);
+            const uint64_t kBase   = static_cast<uint64_t>(kh) * (1024ULL * 16ULL);
+            DataCopyParams dp;
+            dp.blockCount = 4U;     // 4 N1 blocks (= 64 N elements)
+            dp.blockLen   = 1024U;  // 1024 * 16 bf16 = 32 KB burst!
+            dp.srcStride  = 1024U;  // skip other K_half (1024 * 16 bf16 = 1024 blocks of 32B)
+            dp.dstStride  = 0U;
+            DataCopy(dstBL1, w13Gm_[expBase + nBase + kBase], dp);
+            return;
+        }
+        if constexpr (LAYOUT == Ep2WeightLayout::kNdNt) {
             const uint64_t expBase = static_cast<uint64_t>(expId) * (kW13NEp2 * kH);
             const uint64_t nOff    = static_cast<uint64_t>(ic) * 64ULL * kH;
             const uint64_t kOff    = static_cast<uint64_t>(kh) * 1024ULL;
@@ -878,13 +917,21 @@ private:
         DataCopy(dstBL1, w13Gm_[expBase + kBase + nBase], dp);
     }
 
-    // Prefetch full K=512 (32 K1 blocks) x nSub=128 from w2 [128, K1=32, N=2048, 16]
-    // 32 * 128 * 16 = 65536 bf16 = 128 KB (4 KB contiguous burst per K1 block!)
-    __aicore__ inline void PrefetchW2Tile_NzNt(
+    // Prefetch full K=512 (32 K1 blocks) x nSub=128 = 65536 bf16 (128 KB):
+    //   - kNzNn: w2 [128, N1=128, K=512, 16] -> SINGLE 128 KB contiguous HBM burst!
+    //   - kNzNt: w2 [128, K1=32, N=2048, 16] -> 32 x 4 KB bursts
+    //   - kNdNt: w2 [128, N=2048, K=512] ND  -> Nd2Nz
+    __aicore__ inline void PrefetchW2Tile_Ep2(
         const LocalTensor<bfloat16_t>& dstBL1,
         uint32_t expId, uint32_t nb)
     {
-        if constexpr (IS_ND_NT) {
+        if constexpr (LAYOUT == Ep2WeightLayout::kNzNn) {
+            const uint64_t expBase = static_cast<uint64_t>(expId) * (kInterEp2 * kH);
+            const uint64_t nBase   = static_cast<uint64_t>(nb) * (8ULL * kInterEp2 * 16ULL);
+            DataCopy(dstBL1, w2Gm_[expBase + nBase], 128U * kInterEp2);
+            return;
+        }
+        if constexpr (LAYOUT == Ep2WeightLayout::kNdNt) {
             const uint64_t expBase = static_cast<uint64_t>(expId) * (kH * kInterEp2);
             const uint64_t nOff    = static_cast<uint64_t>(nb) * 128ULL * kInterEp2;
             Nd2NzParams p;
@@ -930,11 +977,28 @@ private:
         PipeBarrier<PIPE_MTE1>();
     }
 
-    // Single-instruction load of packed [64_K, 256_N] (64 contiguous fractals = 32 KB) from bL1 -> L0B!
-    __aicore__ inline void LoadB64x256_NzNt(
+    // Load packed [64_K, 256_N] (64 fractals = 32 KB) from bL1 -> L0B:
+    //   - kNzNt / kNdNt: single LoadData2D(64)
+    //   - kNzNn:         LoadData3D(l1H=16, kExtension=256, mExtension=64, enTranspose=1)
+    __aicore__ inline void LoadB64x256_Ep2(
         const LocalTensor<bfloat16_t>& dstL0B,
         const LocalTensor<bfloat16_t>& srcBL1, uint32_t kSubIdx)
     {
+        if constexpr (LAYOUT == Ep2WeightLayout::kNzNn) {
+            LoadData3DParamsV2<bfloat16_t> p;
+            p.l1H = 16; p.l1W = 16;
+            p.padList[0] = 0; p.padList[1] = 0; p.padList[2] = 0; p.padList[3] = 0;
+            p.kExtension = 256; p.mExtension = 64;
+            p.kStartPt = 0; p.mStartPt = static_cast<uint16_t>(kSubIdx * 64U);
+            p.strideW = 1; p.strideH = 1; p.filterW = 1; p.filterH = 1;
+            p.dilationFilterW = 1; p.dilationFilterH = 1;
+            p.enTranspose = 1; p.fMatrixCtrl = 0;
+            p.channelSize = 256;
+            PipeBarrier<PIPE_MTE1>();
+            LoadData(dstL0B, srcBL1, p);
+            PipeBarrier<PIPE_MTE1>();
+            return;
+        }
         LoadData2DParams p;
         p.startIndex  = static_cast<uint16_t>(kSubIdx * 64U); // 4 K1 * 16 N1 = 64 fractals per kSub=64
         p.repeatTimes = 64;
@@ -946,13 +1010,27 @@ private:
         PipeBarrier<PIPE_MTE1>();
     }
 
-    // Prefetch 128KB tile [kChunk=256 (16 K1), nSub=256 (16 N1)] from w13 [128, K1=128, N=1024, 16]
-    // 8 KB contiguous HBM bursts (4x larger than v10's 2 KB!)
-    __aicore__ inline void PrefetchW13Chunk256_NzNt(
+    // Prefetch 128KB tile [kChunk=256 (16 K1), nSub=256 (16 N1)] from w13:
+    //   - kNzNn: [128, N1=64, K=2048, 16] -> 16 x 8 KB contiguous bursts!
+    //   - kNzNt: [128, K1=128, N=1024, 16] -> 16 x 8 KB contiguous bursts!
+    //   - kNdNt: [128, N=1024, K=2048] ND  -> Nd2Nz
+    __aicore__ inline void PrefetchW13Chunk256_Ep2(
         const LocalTensor<bfloat16_t>& dstBL1,
         uint32_t expId, uint32_t ic, uint32_t kc)
     {
-        if constexpr (IS_ND_NT) {
+        if constexpr (LAYOUT == Ep2WeightLayout::kNzNn) {
+            const uint64_t expBase = static_cast<uint64_t>(expId) * (kH * kW13NEp2);
+            const uint64_t nBase   = static_cast<uint64_t>(ic) * (16ULL * kH * 16ULL);
+            const uint64_t kBase   = static_cast<uint64_t>(kc) * (256ULL * 16ULL);
+            DataCopyParams dp;
+            dp.blockCount = 16U;    // 16 N1 slices (= 256 N elements)
+            dp.blockLen   = 256U;   // 256 * 16 bf16 = 8192 B = 256 * 32B (8 KB burst!)
+            dp.srcStride  = 1792U;  // (2048 - 256) * 16 * 2 / 32 = 1792 blocks
+            dp.dstStride  = 0U;
+            DataCopy(dstBL1, w13Gm_[expBase + nBase + kBase], dp);
+            return;
+        }
+        if constexpr (LAYOUT == Ep2WeightLayout::kNdNt) {
             const uint64_t expBase = static_cast<uint64_t>(expId) * (kW13NEp2 * kH);
             const uint64_t nOff    = static_cast<uint64_t>(ic) * 256ULL * kH;
             const uint64_t kOff    = static_cast<uint64_t>(kc) * 256ULL;
@@ -974,13 +1052,27 @@ private:
         DataCopy(dstBL1, w13Gm_[expBase + kBase + nBase], dp);
     }
 
-    // Prefetch 128KB tile [kChunk=256 (16 K1), nSub=256 (16 N1)] from w2 [128, K1=32, N=2048, 16]
-    // 8 KB contiguous HBM bursts (2x larger than v10's 4 KB!)
-    __aicore__ inline void PrefetchW2Chunk256_NzNt(
+    // Prefetch 128KB tile [kChunk=256 (16 K1), nSub=256 (16 N1)] from w2:
+    //   - kNzNn: [128, N1=128, K=512, 16] -> 16 x 8 KB contiguous bursts!
+    //   - kNzNt: [128, K1=32, N=2048, 16] -> 16 x 8 KB contiguous bursts!
+    //   - kNdNt: [128, N=2048, K=512] ND  -> Nd2Nz
+    __aicore__ inline void PrefetchW2Chunk256_Ep2(
         const LocalTensor<bfloat16_t>& dstBL1,
         uint32_t expId, uint32_t nb, uint32_t kh)
     {
-        if constexpr (IS_ND_NT) {
+        if constexpr (LAYOUT == Ep2WeightLayout::kNzNn) {
+            const uint64_t expBase = static_cast<uint64_t>(expId) * (kInterEp2 * kH);
+            const uint64_t nBase   = static_cast<uint64_t>(nb) * (16ULL * kInterEp2 * 16ULL);
+            const uint64_t kBase   = static_cast<uint64_t>(kh) * (256ULL * 16ULL);
+            DataCopyParams dp;
+            dp.blockCount = 16U;    // 16 N1 slices (= 256 N elements)
+            dp.blockLen   = 256U;   // 8 KB burst!
+            dp.srcStride  = 256U;   // (512 - 256) * 16 * 2 / 32 = 256 blocks
+            dp.dstStride  = 0U;
+            DataCopy(dstBL1, w2Gm_[expBase + nBase + kBase], dp);
+            return;
+        }
+        if constexpr (LAYOUT == Ep2WeightLayout::kNdNt) {
             const uint64_t expBase = static_cast<uint64_t>(expId) * (kH * kInterEp2);
             const uint64_t nOff    = static_cast<uint64_t>(nb) * 256ULL * kInterEp2;
             const uint64_t kOff    = static_cast<uint64_t>(kh) * 256ULL;
@@ -1027,7 +1119,7 @@ private:
             LoadAForStage1(aL1_[0], mt0);
             SetFlag<HardEvent::MTE2_MTE1>(EV_AL1_0);
             WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0);
-            PrefetchW13Chunk256_NzNt(bL1_[0], actExpId_[mtExpU_[mt0]], ic0, 0U);
+            PrefetchW13Chunk256_Ep2(bL1_[0], actExpId_[mtExpU_[mt0]], ic0, 0U);
             SetFlag<HardEvent::MTE2_MTE1>(EV_BL1_0);
         }
 
@@ -1060,14 +1152,14 @@ private:
 
                 if (kc + 1U < 8U) {
                     WaitFlag<HardEvent::MTE1_MTE2>(evNB);
-                    PrefetchW13Chunk256_NzNt(bL1_[nbSlot * kBSlotElems], eid, ic, kc + 1U);
+                    PrefetchW13Chunk256_Ep2(bL1_[nbSlot * kBSlotElems], eid, ic, kc + 1U);
                     SetFlag<HardEvent::MTE2_MTE1>(evNB);
                 } else if (ti + 1U < tCnt) {
                     const uint32_t nTask = task + 1U;
                     const uint32_t nMt   = nTask >> 2;
                     const uint32_t nIc   = nTask & 3U;
                     WaitFlag<HardEvent::MTE1_MTE2>(evNB);
-                    PrefetchW13Chunk256_NzNt(bL1_[nbSlot * kBSlotElems], actExpId_[mtExpU_[nMt]], nIc, 0U);
+                    PrefetchW13Chunk256_Ep2(bL1_[nbSlot * kBSlotElems], actExpId_[mtExpU_[nMt]], nIc, 0U);
                     SetFlag<HardEvent::MTE2_MTE1>(evNB);
                     if (nMt != mt) {
                         const uint32_t naSlot = 1U - aSlot;
@@ -1084,7 +1176,7 @@ private:
                 // 4 sub-steps of kSub=64 (strict single-slot L0A/L0B -> zero MTE1/M conflict)
                 for (uint32_t ks = 0U; ks < 4U; ++ks) {
                     LoadA16x64(aL0_[0], curAL1, (kc * 16U) + ks * 4U);
-                    LoadB64x256_NzNt(bL0_[0], curBL1, ks);
+                    LoadB64x256_Ep2(bL0_[0], curBL1, ks);
                     SetFlag<HardEvent::MTE1_M>(4);
                     WaitFlag<HardEvent::MTE1_M>(4);
                     PipeBarrier<PIPE_M>();
@@ -1148,7 +1240,7 @@ private:
                            mtMc_[mt0], kMPad, kInterEp2);
             SetFlag<HardEvent::MTE2_MTE1>(EV_AL1_0);
             WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0);
-            PrefetchW2Chunk256_NzNt(bL1_[0], actExpId_[u0], nb0, 0U);
+            PrefetchW2Chunk256_Ep2(bL1_[0], actExpId_[u0], nb0, 0U);
             SetFlag<HardEvent::MTE2_MTE1>(EV_BL1_0);
         }
 
@@ -1180,7 +1272,7 @@ private:
 
                 if (kh == 0U) {
                     WaitFlag<HardEvent::MTE1_MTE2>(evNB);
-                    PrefetchW2Chunk256_NzNt(bL1_[nbSlot * kBSlotElems], eid, nb, 1U);
+                    PrefetchW2Chunk256_Ep2(bL1_[nbSlot * kBSlotElems], eid, nb, 1U);
                     SetFlag<HardEvent::MTE2_MTE1>(evNB);
                 } else if (ti + 1U < tCnt) {
                     const uint32_t nTask = task + 1U;
@@ -1188,7 +1280,7 @@ private:
                     const uint32_t nNb   = nTask & 7U;
                     const uint32_t nU    = mtExpU_[nMt];
                     WaitFlag<HardEvent::MTE1_MTE2>(evNB);
-                    PrefetchW2Chunk256_NzNt(bL1_[nbSlot * kBSlotElems], actExpId_[nU], nNb, 0U);
+                    PrefetchW2Chunk256_Ep2(bL1_[nbSlot * kBSlotElems], actExpId_[nU], nNb, 0U);
                     SetFlag<HardEvent::MTE2_MTE1>(evNB);
                     if (nMt != mt) {
                         const uint32_t naSlot = 1U - aSlot;
@@ -1207,7 +1299,7 @@ private:
 
                 for (uint32_t ks = 0U; ks < 4U; ++ks) {
                     LoadA16x64(aL0_[0], curAL1, (kh * 16U) + ks * 4U);
-                    LoadB64x256_NzNt(bL0_[0], curBL1, ks);
+                    LoadB64x256_Ep2(bL0_[0], curBL1, ks);
                     SetFlag<HardEvent::MTE1_M>(4);
                     WaitFlag<HardEvent::MTE1_M>(4);
                     PipeBarrier<PIPE_M>();
@@ -1268,7 +1360,7 @@ private:
             else LoadAForStage1(aL1_[0], mt0);
             SetFlag<HardEvent::MTE2_MTE1>(EV_AL1_0);
             WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0);
-            PrefetchW13Half_NzNt(bL1_[0], actExpId_[mtExpU_[mt0]], ic0, 0U);
+            PrefetchW13Half_Ep2(bL1_[0], actExpId_[mtExpU_[mt0]], ic0, 0U);
             SetFlag<HardEvent::MTE2_MTE1>(EV_BL1_0);
         }
 
@@ -1289,7 +1381,7 @@ private:
 
             // Prefetch kh=1 into bL1[1] while computing kh=0 from bL1[0]
             WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
-            PrefetchW13Half_NzNt(bL1_[kBSlotElems], actExpId_[u], ic, 1U);
+            PrefetchW13Half_Ep2(bL1_[kBSlotElems], actExpId_[u], ic, 1U);
             SetFlag<HardEvent::MTE2_MTE1>(EV_BL1_1);
 
             if (firstOfMt) WaitFlag<HardEvent::MTE2_MTE1>(evA);
@@ -1300,7 +1392,7 @@ private:
             // Compute kh=0 (k = 0..1023 -> 8 sub-steps of kSub=128, strict single-slot L0A/L0B)
             for (uint32_t ks = 0U; ks < 8U; ++ks) {
                 LoadA16x128(aL0_[0], curAL1, ks * 8U);
-                LoadB128xN_NzNt(bL0_[0], bL1_[0], ks * 8U, kN1Sub);
+                LoadB128xN_Ep2(bL0_[0], bL1_[0], ks * 8U, 1024U, kN1Sub);
                 SetFlag<HardEvent::MTE1_M>(4);
                 WaitFlag<HardEvent::MTE1_M>(4);
                 PipeBarrier<PIPE_M>();
@@ -1320,7 +1412,7 @@ private:
                 const uint32_t nMt   = nTask >> 4;
                 const uint32_t nIc   = nTask & 15U;
                 WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0);
-                PrefetchW13Half_NzNt(bL1_[0], actExpId_[mtExpU_[nMt]], nIc, 0U);
+                PrefetchW13Half_Ep2(bL1_[0], actExpId_[mtExpU_[nMt]], nIc, 0U);
                 SetFlag<HardEvent::MTE2_MTE1>(EV_BL1_0);
                 if (!singleTokReuse && nMt != mt) {
                     const uint32_t naSlot = 1U - aSlot;
@@ -1335,7 +1427,7 @@ private:
             // Compute kh=1 (k = 1024..2047 -> 8 sub-steps of kSub=128, strict single-slot L0A/L0B)
             for (uint32_t ks = 0U; ks < 8U; ++ks) {
                 LoadA16x128(aL0_[0], curAL1, (8U + ks) * 8U);
-                LoadB128xN_NzNt(bL0_[0], bL1_[kBSlotElems], ks * 8U, kN1Sub);
+                LoadB128xN_Ep2(bL0_[0], bL1_[kBSlotElems], ks * 8U, 1024U, kN1Sub);
                 SetFlag<HardEvent::MTE1_M>(4);
                 WaitFlag<HardEvent::MTE1_M>(4);
                 PipeBarrier<PIPE_M>();
@@ -1432,7 +1524,7 @@ private:
                            mtMc_[mt0], kMPad, kInterEp2);
             SetFlag<HardEvent::MTE2_MTE1>(EV_AL1_0);
             WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0);
-            PrefetchW2Tile_NzNt(bL1_[0], actExpId_[u0], nb0);
+            PrefetchW2Tile_Ep2(bL1_[0], actExpId_[u0], nb0);
             SetFlag<HardEvent::MTE2_MTE1>(EV_BL1_0);
         }
 
@@ -1459,7 +1551,7 @@ private:
                 const uint32_t nNb = nTask & kN2Mask;
                 const uint32_t nU  = mtExpU_[nMt];
                 WaitFlag<HardEvent::MTE1_MTE2>(evNB);
-                PrefetchW2Tile_NzNt(bL1_[nbSlot * kBSlotElems], actExpId_[nU], nNb);
+                PrefetchW2Tile_Ep2(bL1_[nbSlot * kBSlotElems], actExpId_[nU], nNb);
                 SetFlag<HardEvent::MTE2_MTE1>(evNB);
                 if (nMt != mt) {
                     const uint32_t naSlot = 1U - aSlot;
@@ -1484,7 +1576,7 @@ private:
             // K = 512 -> 4 sub-steps of kSub=128 (strict single-slot L0A/L0B)
             for (uint32_t ks = 0U; ks < 4U; ++ks) {
                 LoadA16x128(aL0_[0], curAL1, ks * 8U);
-                LoadB128xN_NzNt(bL0_[0], curBL1, ks * 8U, kN2Sub);
+                LoadB128xN_Ep2(bL0_[0], curBL1, ks * 8U, kInterEp2, kN2Sub);
                 SetFlag<HardEvent::MTE1_M>(4);
                 WaitFlag<HardEvent::MTE1_M>(4);
                 PipeBarrier<PIPE_M>();
@@ -1677,17 +1769,22 @@ extern "C" __global__ __aicore__ void xllm_fused_moe_decode(
     GET_TILING_DATA(td, tiling);
     if (td.numTokens == 0U) return;
 
-    if (TILING_KEY_IS(3)) {
-        XllmFusedMoeDecodeKernelEp2<true> op3;
+    if (TILING_KEY_IS(4)) {
+        XllmFusedMoeDecodeKernelEp2<Ep2WeightLayout::kNzNn> op4;
+        op4.Init(hidden_states, topk_ids, topk_weights, w13, w2,
+                 shared_out, shared_gate_w, out, workspace, td);
+        op4.Process();
+    } else if (TILING_KEY_IS(3)) {
+        XllmFusedMoeDecodeKernelEp2<Ep2WeightLayout::kNdNt> op3;
         op3.Init(hidden_states, topk_ids, topk_weights, w13, w2,
                  shared_out, shared_gate_w, out, workspace, td);
         op3.Process();
     } else if (TILING_KEY_IS(2)) {
-        XllmFusedMoeDecodeKernelEp2<false> op2;
+        XllmFusedMoeDecodeKernelEp2<Ep2WeightLayout::kNzNt> op2;
         op2.Init(hidden_states, topk_ids, topk_weights, w13, w2,
                  shared_out, shared_gate_w, out, workspace, td);
         op2.Process();
-    } else {
+    } else if (TILING_KEY_IS(1)) {
         XllmFusedMoeDecodeKernelEp1 op1;
         op1.Init(hidden_states, topk_ids, topk_weights, w13, w2,
                  shared_out, shared_gate_w, out, workspace, td);

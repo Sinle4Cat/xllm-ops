@@ -11,7 +11,7 @@ endif()
 
 add_ops_tiling_keys(
     OP_NAME XllmFusedMoeDecode
-    TILING_KEYS 1 2 3
+    TILING_KEYS 1 2 3 4
 )
 
 add_ops_compile_options(
