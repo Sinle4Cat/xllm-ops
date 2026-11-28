@@ -176,32 +176,71 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   const uint32_t qkGroups = static_cast<uint32_t>(batchSize * numKHeads);
   const uint32_t convTasks = static_cast<uint32_t>(convTileCount);
 
+  const auto* ssmDesc = context->GetInputDesc(8);
+  if (ssmDesc == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const ge::DataType ssmDtype = ssmDesc->GetDataType();
+  uint64_t stateKeyOffset = 0;
+  if (ssmDtype == ge::DT_FLOAT) {
+    stateKeyOffset = 0;
+  } else if (ssmDtype == ge::DT_FLOAT16) {
+    stateKeyOffset = 10000;
+  } else if (ssmDtype == ge::DT_BF16) {
+    stateKeyOffset = 20000;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+
   uint64_t tilingKey = 0;
   uint32_t blockDim = aivCoreNum;
 
-  if (splitIndices) {
-    tilingKey = isFla ? kKeySplitIdxFla : kKeySplitIdxNonFla;
-    blockDim = std::min(std::max(convTasks, totalHeads), aivCoreNum);
-  } else if (qkGroups <= aivCoreNum) {
-    tilingKey = isFla ? kKeySmallSingleFla : kKeySmallSingleNonFla;
-    blockDim = qkGroups;
-  } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
-                                        static_cast<uint32_t>(numKHeads),
-                                        static_cast<uint32_t>(numVHeads),
-                                        aivCoreNum, 3, 12, 8)) {
-    // Primary B=8, 12, 16 (TP=2, TP=4, NV=8, NonFla) zero-bubble pure-burst engine!
-    tilingKey = isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla;
-    blockDim = aivCoreNum;
-  } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
-                                        static_cast<uint32_t>(numKHeads),
-                                        static_cast<uint32_t>(numVHeads),
-                                        aivCoreNum, 4, 16, 16)) {
-    // B=24, 27B B=16, NV=32 B=16 upfront coalesced engine
-    tilingKey = isFla ? kKeyUpfrontCoalescedFla : kKeyUpfrontCoalescedNonFla;
-    blockDim = aivCoreNum;
+  if (stateKeyOffset == 0) {
+    if (splitIndices) {
+      tilingKey = isFla ? kKeySplitIdxFla : kKeySplitIdxNonFla;
+      blockDim = std::min(std::max(convTasks, totalHeads), aivCoreNum);
+    } else if (qkGroups <= aivCoreNum) {
+      tilingKey = isFla ? kKeySmallSingleFla : kKeySmallSingleNonFla;
+      blockDim = qkGroups;
+    } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
+                                          static_cast<uint32_t>(numKHeads),
+                                          static_cast<uint32_t>(numVHeads),
+                                          aivCoreNum, 3, 12, 8)) {
+      // Primary B=8, 12, 16 (TP=2, TP=4, NV=8, NonFla) zero-bubble pure-burst engine!
+      tilingKey = isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla;
+      blockDim = aivCoreNum;
+    } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
+                                          static_cast<uint32_t>(numKHeads),
+                                          static_cast<uint32_t>(numVHeads),
+                                          aivCoreNum, 4, 16, 16)) {
+      // B=24, 27B B=16, NV=32 B=16 upfront coalesced engine
+      tilingKey = isFla ? kKeyUpfrontCoalescedFla : kKeyUpfrontCoalescedNonFla;
+      blockDim = aivCoreNum;
+    } else {
+      tilingKey = isFla ? kKeyMultiGrpStreamFla : kKeyMultiGrpStreamNonFla;
+      blockDim = aivCoreNum;
+    }
   } else {
-    tilingKey = isFla ? kKeyMultiGrpStreamFla : kKeyMultiGrpStreamNonFla;
-    blockDim = aivCoreNum;
+    // Low-precision (FP16 / BF16) ssm_state storage with FP32 UB recurrence:
+    //   +104/+114 : 3-buffer (hFp32 64KB + in16 32KB + out16 32KB) zero-bubble upfront engine
+    //   +103/+113 : 3-buffer multi-group streaming engine (large batch / TP=1 / B=32)
+    //   +2001/+2011 : 3-buffer splitIndices engine (2D [B, 2] with -1 padding)
+    if (splitIndices) {
+      tilingKey = stateKeyOffset + (isFla ? kKeySplitIdxFla : kKeySplitIdxNonFla);
+      blockDim = std::min(std::max(convTasks, totalHeads), aivCoreNum);
+    } else if (qkGroups <= aivCoreNum) {
+      tilingKey = stateKeyOffset + (isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla);
+      blockDim = qkGroups;
+    } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
+                                          static_cast<uint32_t>(numKHeads),
+                                          static_cast<uint32_t>(numVHeads),
+                                          aivCoreNum, 3, 12, 8)) {
+      tilingKey = stateKeyOffset + (isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla);
+      blockDim = aivCoreNum;
+    } else {
+      tilingKey = stateKeyOffset + (isFla ? kKeyMultiGrpStreamFla : kKeyMultiGrpStreamNonFla);
+      blockDim = aivCoreNum;
+    }
   }
 
   if (blockDim == 0) {

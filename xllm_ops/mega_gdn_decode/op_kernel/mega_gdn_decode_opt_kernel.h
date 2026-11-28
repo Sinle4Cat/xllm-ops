@@ -2237,6 +2237,1027 @@ __aicore__ inline void RunSplitIndices(
   pipe_barrier(PIPE_ALL);
 }
 
+
+// ============================================================================
+// Low-Precision (FP16 / BF16) ssm_state Storage + FP32 UB Recurrence Engines
+//   Uses exact same 128 KB state region with ZERO extra UB & ZERO in-place alias:
+//     hFp32 : ub +      0 (64 KB) - FP32 compute buffer (PIPE_V only!)
+//     in16  : ub +  65536 (32 KB) - 16-bit MTE2 prefetch buffer (EVENT_ID0)
+//     out16 : ub +  98304 (32 KB) - 16-bit MTE3 store buffer (EVENT_ID1)
+//   Enables 100% triple overlap: MTE2(H[h+1]) || PIPE_V(H[h]) || MTE3(H[h-1])
+//   while cutting ssm_state HBM traffic in half (32 KB R + 32 KB W per head)!
+// ============================================================================
+
+template <typename A, typename B>
+struct IsSameType {
+  static constexpr bool value = false;
+};
+template <typename A>
+struct IsSameType<A, A> {
+  static constexpr bool value = true;
+};
+
+template <typename StateT>
+__aicore__ inline void CastState16KToFp32(__ubuf__ float* dst, __ubuf__ StateT* src) {
+  if constexpr (IsSameType<StateT, bfloat16_t>::value) {
+    vconv_bf162f32(dst,        src,        128, 1, 1, 8, 4);
+    vconv_bf162f32(dst + 8192, src + 8192, 128, 1, 1, 8, 4);
+  } else {
+    vconv_f162f32(dst,        src,        128, 1, 1, 8, 4);
+    vconv_f162f32(dst + 8192, src + 8192, 128, 1, 1, 8, 4);
+  }
+}
+
+template <typename StateT>
+__aicore__ inline void CastFp32ToState16K(__ubuf__ StateT* dst, __ubuf__ float* src) {
+  if constexpr (IsSameType<StateT, bfloat16_t>::value) {
+    vconv_f322bf16r(dst,        src,        128, 1, 1, 4, 8);
+    vconv_f322bf16r(dst + 8192, src + 8192, 128, 1, 1, 4, 8);
+  } else {
+    vconv_f322f16r(dst,        src,        128, 1, 1, 4, 8);
+    vconv_f322f16r(dst + 8192, src + 8192, 128, 1, 1, 4, 8);
+  }
+}
+
+template <bool Fla, typename StateT>
+__aicore__ inline void RunUpfrontPureLowPrec(
+    __gm__ bfloat16_t* qkvGm,
+    __gm__ bfloat16_t* zGm,
+    __gm__ bfloat16_t* bGm,
+    __gm__ bfloat16_t* aGm,
+    __gm__ bfloat16_t* convWGm,
+    __gm__ bfloat16_t* convStateGm,
+    __gm__ float* aLogGm,
+    __gm__ float* dtBiasGm,
+    __gm__ StateT* ssmStateGm,
+    __gm__ int32_t* readIdxGm,
+    __gm__ int32_t* writeIdxGm,
+    __gm__ bfloat16_t* normWGm,
+    __gm__ bfloat16_t* convOutGm,
+    __gm__ bfloat16_t* convStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
+    __gm__ bfloat16_t* outGm,
+    int32_t B,
+    int32_t NK,
+    int32_t NV) {
+  set_mask_norm();
+  set_vector_mask(-1, -1);
+
+  const int32_t coreIdx = static_cast<int32_t>(get_block_idx());
+  const int32_t coreNum = static_cast<int32_t>(get_block_num());
+  const int32_t ratio = NV / NK;
+  const int32_t tilesPerGrp = 2 + ratio;
+  const int32_t totalGroups = B * NK;
+  const int32_t grpStart = (coreIdx * totalGroups) / coreNum;
+  const int32_t G = ((coreIdx + 1) * totalGroups) / coreNum - grpStart;
+  if (G <= 0) {
+    return;
+  }
+
+  const int32_t b0  = grpStart / NK;
+  const int32_t hk0 = grpStart % NK;
+  const int32_t hv0 = hk0 * ratio;
+  const int32_t totalHeads = G * ratio;
+  const int32_t totalTiles = G * tilesPerGrp;
+  const int32_t convTilesTotal = 2 * NK + NV;
+  const int32_t convDim = convTilesTotal * kHeadDim;
+  const int32_t convStateStride = 3 * convDim;
+  const int32_t ssmStateStride = NV * kSsmElems;
+  const int32_t vWidth = NV * kHeadDim;
+  const int32_t rowElems = totalTiles * kHeadDim;
+
+  AscendC::TPipe pipe;
+  AscendC::TBuf<AscendC::TPosition::VECCALC> ubBuf;
+  pipe.InitBuffer(ubBuf, 195840);
+  __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(ubBuf.Get<uint8_t>().GetPhyAddr());
+
+  __ubuf__ float*  hFp32          = reinterpret_cast<__ubuf__ float*>(ub + 0);       // 64 KB
+  __ubuf__ StateT* in16           = reinterpret_cast<__ubuf__ StateT*>(ub + 65536);  // 32 KB
+  __ubuf__ StateT* out16          = reinterpret_cast<__ubuf__ StateT*>(ub + 98304);  // 32 KB
+  __ubuf__ float* accBuf          = reinterpret_cast<__ubuf__ float*>(ub + 131328);
+  __ubuf__ float* brcKBuf         = reinterpret_cast<__ubuf__ float*>(ub + 147968);
+  __ubuf__ float* brcQBuf         = reinterpret_cast<__ubuf__ float*>(ub + 152064);
+  __ubuf__ float* brcDecayUb      = reinterpret_cast<__ubuf__ float*>(ub + 156160);
+  __ubuf__ float* brcBetaUb       = reinterpret_cast<__ubuf__ float*>(ub + 156416);
+  __ubuf__ float* predBuf         = reinterpret_cast<__ubuf__ float*>(ub + 156672);
+  __ubuf__ float* deltaBuf        = reinterpret_cast<__ubuf__ float*>(ub + 157440);
+  __ubuf__ float* allQkvFp32      = reinterpret_cast<__ubuf__ float*>(ub + 157952);
+  __ubuf__ float* normWFp32       = reinterpret_cast<__ubuf__ float*>(ub + 164096);
+  __ubuf__ bfloat16_t* normWBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 164608);
+
+  __ubuf__ bfloat16_t* defReadoutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 164864);
+  __ubuf__ bfloat16_t* defZBf16       = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 166912);
+  __ubuf__ bfloat16_t* defOutBf16     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 168960);
+
+  __ubuf__ int32_t* readIdxUb    = reinterpret_cast<__ubuf__ int32_t*>(ub + 171008);
+  __ubuf__ int32_t* writeIdxUb   = reinterpret_cast<__ubuf__ int32_t*>(ub + 171072);
+  __ubuf__ bfloat16_t* aGrpBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 171136);
+  __ubuf__ bfloat16_t* bGrpBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 171200);
+  __ubuf__ float* aGrpFp32       = reinterpret_cast<__ubuf__ float*>(ub + 171264);
+  __ubuf__ float* bGrpFp32       = reinterpret_cast<__ubuf__ float*>(ub + 171520);
+  __ubuf__ float* aLogGrpFp32    = reinterpret_cast<__ubuf__ float*>(ub + 171776);
+  __ubuf__ float* dtGrpFp32      = reinterpret_cast<__ubuf__ float*>(ub + 172032);
+  __ubuf__ float* decayUb        = reinterpret_cast<__ubuf__ float*>(ub + 172288);
+  __ubuf__ float* betaUb         = reinterpret_cast<__ubuf__ float*>(ub + 172544);
+  __ubuf__ float* gateTmp0       = reinterpret_cast<__ubuf__ float*>(ub + 172800);
+  __ubuf__ float* gateTmp1       = reinterpret_cast<__ubuf__ float*>(ub + 173056);
+  __ubuf__ float* ones64         = reinterpret_cast<__ubuf__ float*>(ub + 173312);
+  __ubuf__ float* twenty64       = reinterpret_cast<__ubuf__ float*>(ub + 173568);
+  __ubuf__ float* sumZeroBuf     = reinterpret_cast<__ubuf__ float*>(ub + 173824);
+  __ubuf__ float* brcNormBuf     = reinterpret_cast<__ubuf__ float*>(ub + 174080);
+
+  __ubuf__ bfloat16_t* convWBf16   = reinterpret_cast<__ubuf__ bfloat16_t*>(accBuf);
+  __ubuf__ bfloat16_t* convInBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 174336);
+  __ubuf__ bfloat16_t* convOutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 186624);
+  __ubuf__ float* convAccFp32      = reinterpret_cast<__ubuf__ float*>(ub + 189696);
+  __ubuf__ float* convWTmp         = reinterpret_cast<__ubuf__ float*>(ub + 192768);
+  __ubuf__ float* convInTmp        = brcKBuf;
+  __ubuf__ float* convSiluTmp      = brcQBuf;
+
+  // Step 0: Upfront Loads
+  copy_gm_to_ubuf_align_b32(readIdxUb,  readIdxGm  + b0, 0, 1, 4, 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm + b0, 0, 1, 4, 0, 0, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_S, EVENT_ID3);
+
+  const int32_t flatHead0 = b0 * NV + hv0;
+  copy_gm_to_ubuf(normWBf16, normWGm, 0, 1, 8, 0, 0);
+  copy_gm_to_ubuf_align_b16(aGrpBf16,    aGm + flatHead0, 0, 1, static_cast<uint32_t>(totalHeads * 2), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b16(bGrpBf16,    bGm + flatHead0, 0, 1, static_cast<uint32_t>(totalHeads * 2), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(aLogGrpFp32, aLogGm + hv0,    0, 1, static_cast<uint32_t>(totalHeads * 4), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(dtGrpFp32,   dtBiasGm + hv0,  0, 1, static_cast<uint32_t>(totalHeads * 4), 0, 0, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+
+  copy_gm_to_ubuf(defZBf16,
+                  zGm + static_cast<int64_t>(b0) * vWidth + static_cast<int64_t>(hv0) * kHeadDim,
+                  0, 1, static_cast<uint16_t>(totalHeads * 8), 0, 0);
+
+  const int32_t qOff = hk0 * kHeadDim;
+  const int32_t kOff = (NK + hk0) * kHeadDim;
+  const int32_t vOff = (2 * NK + hv0) * kHeadDim;
+  const uint16_t lenQ = static_cast<uint16_t>(G * 8);
+  const uint16_t lenV = static_cast<uint16_t>(totalHeads * 8);
+  const uint16_t gmStrQ = static_cast<uint16_t>((convTilesTotal - G) * 8);
+  const uint16_t gmStrV = static_cast<uint16_t>((convTilesTotal - totalHeads) * 8);
+  const uint16_t ubStrQ = static_cast<uint16_t>((totalTiles - G) * 8);
+  const uint16_t ubStrV = static_cast<uint16_t>((2 * G) * 8);
+  const int32_t ubKOff  = G * kHeadDim;
+  const int32_t ubVOff  = 2 * G * kHeadDim;
+
+  copy_gm_to_ubuf(convWBf16 + 0,      convWGm + qOff, 0, 4, lenQ, gmStrQ, ubStrQ);
+  copy_gm_to_ubuf(convWBf16 + ubKOff, convWGm + kOff, 0, 4, lenQ, gmStrQ, ubStrQ);
+  copy_gm_to_ubuf(convWBf16 + ubVOff, convWGm + vOff, 0, 4, lenV, gmStrV, ubStrV);
+
+  vector_dup(ones64,     1.0f,  1, 1, 1, 8, 8);
+  vector_dup(twenty64,   20.0f, 1, 1, 1, 8, 8);
+  vector_dup(sumZeroBuf, 0.0f,  1, 1, 1, 8, 8);
+
+  wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID3);
+  const int32_t rs0 = readIdxUb[0];
+  const int32_t ws0 = writeIdxUb[0];
+
+  __gm__ bfloat16_t* csBase  = convStateGm + static_cast<int64_t>(rs0) * convStateStride;
+  __gm__ bfloat16_t* qkvBase = qkvGm + static_cast<int64_t>(b0) * convDim;
+  copy_gm_to_ubuf(convInBf16 + 0,      csBase + qOff, 0, 3, lenQ, gmStrQ, ubStrQ);
+  copy_gm_to_ubuf(convInBf16 + ubKOff, csBase + kOff, 0, 3, lenQ, gmStrQ, ubStrQ);
+  copy_gm_to_ubuf(convInBf16 + ubVOff, csBase + vOff, 0, 3, lenV, gmStrV, ubStrV);
+  __ubuf__ bfloat16_t* row3 = convInBf16 + 3 * rowElems;
+  copy_gm_to_ubuf(row3 + 0,      qkvBase + qOff, 0, 1, lenQ, 0, 0);
+  copy_gm_to_ubuf(row3 + ubKOff, qkvBase + kOff, 0, 1, lenQ, 0, 0);
+  copy_gm_to_ubuf(row3 + ubVOff, qkvBase + vOff, 0, 1, lenV, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID2);
+  set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+
+  __gm__ StateT* ssmInBase  = ssmStateGm    + static_cast<int64_t>(rs0) * ssmStateStride + static_cast<int64_t>(hv0) * kSsmElems;
+  __gm__ StateT* ssmOutBase = ssmStateOutGm + static_cast<int64_t>(ws0) * ssmStateStride + static_cast<int64_t>(hv0) * kSsmElems;
+
+  // Prefetch H[0] (32 KB = 1024 blocks) into in16 while Gates + Conv1d run!
+  copy_gm_to_ubuf(in16, ssmInBase, 0, 1, 1024, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+  // Step 1: Gates + Conv1d + NormQK
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+  vconv_bf162f32(normWFp32, normWBf16, 2, 1, 1, 8, 4);
+  vconv_bf162f32(aGrpFp32,  aGrpBf16,  1, 1, 1, 8, 4);
+  vconv_bf162f32(bGrpFp32,  bGrpBf16,  1, 1, 1, 8, 4);
+  pipe_barrier(PIPE_V);
+  ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32,
+                 gateTmp0, gateTmp1, ones64, twenty64);
+  pipe_barrier(PIPE_V);
+  vbrcb(reinterpret_cast<__ubuf__ uint32_t*>(brcDecayUb),
+        reinterpret_cast<__ubuf__ uint32_t*>(decayUb), 1, 8, 1);
+  vbrcb(reinterpret_cast<__ubuf__ uint32_t*>(brcBetaUb),
+        reinterpret_cast<__ubuf__ uint32_t*>(betaUb),  1, 8, 1);
+
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+  for (int32_t tOff = 0; tOff < totalTiles; tOff += 6) {
+    const int32_t cnt = (totalTiles - tOff) < 6 ? (totalTiles - tOff) : 6;
+    const uint8_t rep = static_cast<uint8_t>(2 * cnt);
+    const int32_t eOff = tOff * kHeadDim;
+    vconv_bf162f32(convWTmp,  convWBf16  + eOff, rep, 1, 1, 8, 4);
+    vconv_bf162f32(convInTmp, convInBf16 + eOff, rep, 1, 1, 8, 4);
+    pipe_barrier(PIPE_V);
+    vmul(convAccFp32, convWTmp, convInTmp, rep, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    for (int32_t k = 1; k < 4; ++k) {
+      vconv_bf162f32(convWTmp,  convWBf16  + k * rowElems + eOff, rep, 1, 1, 8, 4);
+      vconv_bf162f32(convInTmp, convInBf16 + k * rowElems + eOff, rep, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
+      vmla(convAccFp32, convWTmp, convInTmp, rep, 1, 1, 1, 8, 8, 8);
+      pipe_barrier(PIPE_V);
+    }
+    vmuls(convSiluTmp, convAccFp32, -1.0f, rep, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vexp(convSiluTmp, convSiluTmp, rep, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vadds(convSiluTmp, convSiluTmp, 1.0f, rep, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vdiv(convAccFp32, convAccFp32, convSiluTmp, rep, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    vconv_f322bf16r(convOutBf16 + eOff, convAccFp32, rep, 1, 1, 4, 8);
+    pipe_barrier(PIPE_V);
+    vconv_bf162f32(allQkvFp32 + eOff, convOutBf16 + eOff, rep, 1, 1, 8, 4);
+    pipe_barrier(PIPE_V);
+  }
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+
+  NormalizeQkBatch(G, allQkvFp32, accBuf, sumZeroBuf, brcNormBuf);
+
+  __ubuf__ float* allQ = allQkvFp32;
+  __ubuf__ float* allK = allQkvFp32 + G * kHeadDim;
+  __ubuf__ float* allV = allQkvFp32 + 2 * G * kHeadDim;
+
+  // Step 2: Triple-Overlapped Low-Precision State Loop (in16 || hFp32 || out16)
+  int32_t curG = 0;
+  int32_t curR = 0;
+  for (int32_t h = 0; h < totalHeads; ++h) {
+    __ubuf__ float* qPtr = allQ + curG * kHeadDim;
+    __ubuf__ float* kPtr = allK + curG * kHeadDim;
+    __ubuf__ float* vPtr = allV + h * kHeadDim;
+    if constexpr (Fla) {
+      if (curR == 0) {
+        Broadcast128(brcQBuf, qPtr);
+        Broadcast128(brcKBuf, kPtr);
+        pipe_barrier(PIPE_V);
+      }
+    }
+
+    __ubuf__ float* brcDecayH = brcDecayUb + h * 8;
+    __ubuf__ float* brcBetaH  = brcBetaUb  + h * 8;
+
+    // 1. Cast H[h] from in16 (32 KB) -> hFp32 (64 KB) and immediately prefetch H[h+1] into in16!
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    CastState16KToFp32<StateT>(hFp32, in16);
+    pipe_barrier(PIPE_V);
+    if (h + 1 < totalHeads) {
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      copy_gm_to_ubuf(in16, ssmInBase + static_cast<int64_t>(h + 1) * kSsmElems, 0, 1, 1024, 0, 0);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    }
+
+    // 2. Full FP32 recurrence on hFp32 (overlapped with H[h+1] MTE2 and H[h-1] MTE3!)
+    vmul(hFp32,        hFp32,        brcDecayH, 128, 1, 1, 0, 8, 8, 0);
+    vmul(hFp32 + 8192, hFp32 + 8192, brcDecayH, 128, 1, 1, 0, 8, 8, 0);
+    pipe_barrier(PIPE_V);
+
+    MatVec128<Fla>(predBuf, hFp32, kPtr, brcKBuf, accBuf);
+
+    vsub(deltaBuf, vPtr, predBuf, 2, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    vmul(deltaBuf, deltaBuf, brcBetaH, 2, 1, 1, 0, 8, 8, 0);
+    pipe_barrier(PIPE_V);
+
+    RankOneUpdate128<Fla>(hFp32, kPtr, deltaBuf, brcKBuf, brcQBuf);
+    pipe_barrier(PIPE_V);
+
+    // 3. Cast updated hFp32 -> out16 (32 KB) and launch MTE3 store (overlapped with MatVec(q)!)
+    if (h > 0) {
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    }
+    CastFp32ToState16K<StateT>(out16, hFp32);
+    pipe_barrier(PIPE_V);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    copy_ubuf_to_gm(ssmOutBase + static_cast<int64_t>(h) * kSsmElems, out16, 0, 1, 1024, 0, 0);
+    if (h == 0) {
+      wait_flag(PIPE_V,    PIPE_MTE3, EVENT_ID2);
+      wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+      __gm__ bfloat16_t* coBase  = convOutGm + static_cast<int64_t>(b0) * convDim;
+      __gm__ bfloat16_t* csoBase = convStateOutGm + static_cast<int64_t>(ws0) * convStateStride;
+      __ubuf__ bfloat16_t* saveBase = convInBf16 + rowElems;
+      copy_ubuf_to_gm(coBase + qOff, convOutBf16 + 0,      0, 1, lenQ, 0, 0);
+      copy_ubuf_to_gm(coBase + kOff, convOutBf16 + ubKOff, 0, 1, lenQ, 0, 0);
+      copy_ubuf_to_gm(coBase + vOff, convOutBf16 + ubVOff, 0, 1, lenV, 0, 0);
+      copy_ubuf_to_gm(csoBase + qOff, saveBase + 0,      0, 3, lenQ, ubStrQ, gmStrQ);
+      copy_ubuf_to_gm(csoBase + kOff, saveBase + ubKOff, 0, 3, lenQ, ubStrQ, gmStrQ);
+      copy_ubuf_to_gm(csoBase + vOff, saveBase + ubVOff, 0, 3, lenV, ubStrV, gmStrV);
+    }
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+    // 4. Readout on untouched hFp32 (runs in parallel with out16 MTE3 + in16 MTE2!)
+    MatVec128<Fla>(predBuf, hFp32, qPtr, brcQBuf, accBuf);
+    vconv_f322bf16r(defReadoutBf16 + h * kHeadDim, predBuf, 2, 1, 1, 4, 8);
+    pipe_barrier(PIPE_V);
+
+    if (++curR == ratio) {
+      curR = 0;
+      ++curG;
+    }
+  }
+
+  // Step 3: Batched RMSNorm+SiLU (overlapped with final out16 MTE3 store!)
+  BatchedRmsNormSilu(totalHeads, defOutBf16, defReadoutBf16, defZBf16,
+                     normWFp32, accBuf, sumZeroBuf, brcNormBuf);
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+  copy_ubuf_to_gm(outGm + static_cast<int64_t>(b0) * vWidth + static_cast<int64_t>(hv0) * kHeadDim,
+                  defOutBf16, 0, 1, static_cast<uint16_t>(totalHeads * 8), 0, 0);
+
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+  pipe_barrier(PIPE_ALL);
+}
+
+template <bool Fla, typename StateT>
+__aicore__ inline void RunMultiGrpLowPrec(
+    __gm__ bfloat16_t* qkvGm,
+    __gm__ bfloat16_t* zGm,
+    __gm__ bfloat16_t* bGm,
+    __gm__ bfloat16_t* aGm,
+    __gm__ bfloat16_t* convWGm,
+    __gm__ bfloat16_t* convStateGm,
+    __gm__ float* aLogGm,
+    __gm__ float* dtBiasGm,
+    __gm__ StateT* ssmStateGm,
+    __gm__ int32_t* readIdxGm,
+    __gm__ int32_t* writeIdxGm,
+    __gm__ bfloat16_t* normWGm,
+    __gm__ bfloat16_t* convOutGm,
+    __gm__ bfloat16_t* convStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
+    __gm__ bfloat16_t* outGm,
+    int32_t B,
+    int32_t NK,
+    int32_t NV) {
+  set_mask_norm();
+  set_vector_mask(-1, -1);
+
+  const int32_t coreIdx = static_cast<int32_t>(get_block_idx());
+  const int32_t coreNum = static_cast<int32_t>(get_block_num());
+  const int32_t ratio = NV / NK;
+  const int32_t tilesPerGrp = 2 + ratio;
+  const int32_t totalGroups = B * NK;
+  const int32_t grpStart = (coreIdx * totalGroups) / coreNum;
+  const int32_t grpCount = ((coreIdx + 1) * totalGroups) / coreNum - grpStart;
+  if (grpCount <= 0) return;
+
+  const int32_t convDim = (2 * NK + NV) * kHeadDim;
+  const int32_t convStrideBlk = (convDim - kHeadDim) * 2 / 32;
+  const int32_t convVStrideBlk = (convDim - ratio * kHeadDim) * 2 / 32;
+  const int32_t convStateStride = 3 * convDim;
+  const int32_t ssmStateStride = NV * kSsmElems;
+  const int32_t vWidth = NV * kHeadDim;
+  const int32_t rowElems = tilesPerGrp * kHeadDim;
+
+  AscendC::TPipe pipe;
+  AscendC::TBuf<AscendC::TPosition::VECCALC> ubBuf;
+  pipe.InitBuffer(ubBuf, 195584);
+  __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(ubBuf.Get<uint8_t>().GetPhyAddr());
+
+  __ubuf__ float*  hFp32         = reinterpret_cast<__ubuf__ float*>(ub + 0);       // 64 KB
+  __ubuf__ StateT* in16          = reinterpret_cast<__ubuf__ StateT*>(ub + 65536);  // 32 KB
+  __ubuf__ StateT* out16         = reinterpret_cast<__ubuf__ StateT*>(ub + 98304);  // 32 KB
+  __ubuf__ float* accBuf         = reinterpret_cast<__ubuf__ float*>(ub + 131328);
+  __ubuf__ float* brcKBuf        = reinterpret_cast<__ubuf__ float*>(ub + 147968);
+  __ubuf__ float* brcQBuf        = reinterpret_cast<__ubuf__ float*>(ub + 152064);
+  __ubuf__ float* brcDecayUb     = reinterpret_cast<__ubuf__ float*>(ub + 156160);
+  __ubuf__ float* brcBetaUb      = reinterpret_cast<__ubuf__ float*>(ub + 158208);
+  __ubuf__ float* deltaBuf       = reinterpret_cast<__ubuf__ float*>(ub + 160512);
+  __ubuf__ float* predBuf        = reinterpret_cast<__ubuf__ float*>(ub + 161024);
+  __ubuf__ float* qkvFp32        = reinterpret_cast<__ubuf__ float*>(ub + 161536);
+
+  __ubuf__ bfloat16_t* convWBf16   = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 164608);
+  __ubuf__ bfloat16_t* convInBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 170752);
+  __ubuf__ bfloat16_t* convOutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 176896);
+  __ubuf__ float* normWFp32        = reinterpret_cast<__ubuf__ float*>(ub + 178432);
+  __ubuf__ bfloat16_t* normWBf16   = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 178944);
+
+  __ubuf__ bfloat16_t* defReadoutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 179200);
+  __ubuf__ bfloat16_t* defZBf16       = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 183296);
+  __ubuf__ bfloat16_t* defOutBf16     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 187392);
+
+  __ubuf__ int32_t* readIdxUb    = reinterpret_cast<__ubuf__ int32_t*>(ub + 191488);
+  __ubuf__ int32_t* writeIdxUb   = reinterpret_cast<__ubuf__ int32_t*>(ub + 191616);
+  __ubuf__ float* aLogUb         = reinterpret_cast<__ubuf__ float*>(ub + 191744);
+  __ubuf__ float* dtBiasUb       = reinterpret_cast<__ubuf__ float*>(ub + 192000);
+  __ubuf__ bfloat16_t* aGrpBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 192256);
+  __ubuf__ bfloat16_t* bGrpBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 192384);
+  __ubuf__ float* aGrpFp32       = reinterpret_cast<__ubuf__ float*>(ub + 192512);
+  __ubuf__ float* bGrpFp32       = reinterpret_cast<__ubuf__ float*>(ub + 192768);
+  __ubuf__ float* aLogGrpFp32    = reinterpret_cast<__ubuf__ float*>(ub + 193024);
+  __ubuf__ float* dtGrpFp32      = reinterpret_cast<__ubuf__ float*>(ub + 193280);
+  __ubuf__ float* decayUb        = reinterpret_cast<__ubuf__ float*>(ub + 193536);
+  __ubuf__ float* betaUb         = reinterpret_cast<__ubuf__ float*>(ub + 193792);
+  __ubuf__ float* gateTmp0       = reinterpret_cast<__ubuf__ float*>(ub + 194048);
+  __ubuf__ float* gateTmp1       = reinterpret_cast<__ubuf__ float*>(ub + 194304);
+  __ubuf__ float* ones64         = reinterpret_cast<__ubuf__ float*>(ub + 194560);
+  __ubuf__ float* twenty64       = reinterpret_cast<__ubuf__ float*>(ub + 194816);
+  __ubuf__ float* sumZeroBuf     = reinterpret_cast<__ubuf__ float*>(ub + 195072);
+  __ubuf__ float* brcNormBuf     = gateTmp0;
+
+  const int32_t totalOwnedHeads = grpCount * ratio;
+  int32_t hBi[64], hHk[64], hHv[64], hR[64];
+  {
+    int32_t curBi = grpStart / NK;
+    int32_t curHk = grpStart % NK;
+    int32_t idx = 0;
+    for (int32_t g = 0; g < grpCount; ++g) {
+      const int32_t hvBase = curHk * ratio;
+      for (int32_t r = 0; r < ratio; ++r) {
+        hBi[idx] = curBi;
+        hHk[idx] = curHk;
+        hHv[idx] = hvBase + r;
+        hR[idx]  = r;
+        ++idx;
+      }
+      if (++curHk == NK) { curHk = 0; ++curBi; }
+    }
+  }
+
+  const int32_t b0 = hBi[0];
+  const int32_t bLast = hBi[totalOwnedHeads - 1];
+  const bool singleBatch = (b0 == bLast);
+  const int32_t hk0 = hHk[0];
+  const int32_t hv0 = hHv[0];
+  const int32_t gateCount = totalOwnedHeads < 64 ? totalOwnedHeads : 64;
+  const int32_t bSpan = bLast - b0 + 1;
+
+  copy_gm_to_ubuf_align_b32(readIdxUb,  readIdxGm  + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_S, EVENT_ID3);
+
+  const int32_t flatHead0 = b0 * NV + hv0;
+  copy_gm_to_ubuf(normWBf16, normWGm, 0, 1, 8, 0, 0);
+  copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + flatHead0, 0, 1, static_cast<uint32_t>(gateCount * 2), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + flatHead0, 0, 1, static_cast<uint32_t>(gateCount * 2), 0, 0, 0, 0);
+  if (singleBatch) {
+    copy_gm_to_ubuf_align_b32(aLogGrpFp32, aLogGm + hv0,   0, 1, static_cast<uint32_t>(gateCount * 4), 0, 0, 0, 0);
+    copy_gm_to_ubuf_align_b32(dtGrpFp32,   dtBiasGm + hv0, 0, 1, static_cast<uint32_t>(gateCount * 4), 0, 0, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+  } else {
+    copy_gm_to_ubuf_align_b32(aLogUb,   aLogGm,   0, 1, static_cast<uint32_t>(NV * 4), 0, 0, 0, 0);
+    copy_gm_to_ubuf_align_b32(dtBiasUb, dtBiasGm, 0, 1, static_cast<uint32_t>(NV * 4), 0, 0, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID7);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+  }
+  IssueConvWeightLoad(convWBf16, convWGm, hk0, NK, ratio, tilesPerGrp, convStrideBlk, convVStrideBlk);
+
+  vector_dup(ones64,     1.0f,  1, 1, 1, 8, 8);
+  vector_dup(twenty64,   20.0f, 1, 1, 1, 8, 8);
+  vector_dup(sumZeroBuf, 0.0f,  1, 1, 1, 8, 8);
+
+  wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID3);
+  int32_t rSlotLocal[kMaxBatch];
+  int32_t wSlotLocal[kMaxBatch];
+  for (int32_t j = 0; j < bSpan; ++j) {
+    rSlotLocal[j] = readIdxUb[j];
+    wSlotLocal[j] = writeIdxUb[j];
+  }
+  const int32_t rs0 = rSlotLocal[0];
+
+  IssueConvInputLoad(convInBf16, convStateGm, qkvGm, b0, rs0, hk0, NK, ratio, tilesPerGrp, rowElems, convDim, convStateStride, convStrideBlk, convVStrideBlk);
+  set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID2);
+  set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+
+  const int32_t firstZCnt = totalOwnedHeads < kDeferredCap ? totalOwnedHeads : kDeferredCap;
+  LoadCoalescedZ(defZBf16, zGm, hBi, hHv, 0, firstZCnt, vWidth);
+
+  copy_gm_to_ubuf(in16,
+                  ssmStateGm + static_cast<int64_t>(rs0) * ssmStateStride + static_cast<int64_t>(hv0) * kSsmElems,
+                  0, 1, 1024, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+  if (!singleBatch) {
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID7);
+    for (int32_t i = 0; i < gateCount; ++i) {
+      const int32_t hv = hHv[i];
+      aLogGrpFp32[i] = aLogUb[hv];
+      dtGrpFp32[i]   = dtBiasUb[hv];
+    }
+    set_flag(PIPE_S, PIPE_V, EVENT_ID7);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID7);
+  }
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+  vconv_bf162f32(normWFp32, normWBf16, 2, 1, 1, 8, 4);
+  vconv_bf162f32(aGrpFp32,  aGrpBf16,  1, 1, 1, 8, 4);
+  vconv_bf162f32(bGrpFp32,  bGrpBf16,  1, 1, 1, 8, 4);
+  pipe_barrier(PIPE_V);
+  ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32,
+                 gateTmp0, gateTmp1, ones64, twenty64);
+  pipe_barrier(PIPE_V);
+  const uint8_t gateBrcRep = static_cast<uint8_t>((gateCount + 7) / 8);
+  vbrcb(reinterpret_cast<__ubuf__ uint32_t*>(brcDecayUb),
+        reinterpret_cast<__ubuf__ uint32_t*>(decayUb), 1, 8, gateBrcRep);
+  vbrcb(reinterpret_cast<__ubuf__ uint32_t*>(brcBetaUb),
+        reinterpret_cast<__ubuf__ uint32_t*>(betaUb),  1, 8, gateBrcRep);
+
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+  ComputeConvAndNorm<Fla>(convWBf16, convInBf16, convOutBf16, qkvFp32, accBuf,
+                          sumZeroBuf, brcNormBuf, brcQBuf, brcKBuf, tilesPerGrp, rowElems);
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+  wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+  IssueConvStores(convOutGm, convStateOutGm, convOutBf16, convInBf16,
+                  b0, wSlotLocal[0], hk0, NK, ratio, tilesPerGrp, rowElems,
+                  convDim, convStateStride, convStrideBlk, convVStrideBlk);
+  set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+
+  int32_t defCount = 0;
+  int32_t defOutB[kDeferredCap];
+  int32_t defOutHv[kDeferredCap];
+
+  for (int32_t h = 0; h < totalOwnedHeads; ++h) {
+    const int32_t bi = hBi[h];
+    const int32_t hv = hHv[h];
+    const int32_t r  = hR[h];
+    const bool hasNext = (h + 1 < totalOwnedHeads);
+    const bool nextStartsNewGrp = hasNext && (r == ratio - 1);
+
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    CastState16KToFp32<StateT>(hFp32, in16);
+    pipe_barrier(PIPE_V);
+
+    if (hasNext) {
+      const int32_t nhk = hHk[h + 1];
+      const int32_t nbi = hBi[h + 1];
+      const int32_t nhv = hHv[h + 1];
+      const int32_t nrs = rSlotLocal[nbi - b0];
+
+      if (nextStartsNewGrp) {
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+        wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID2);
+        if (NK > 1) {
+          IssueConvWeightLoad(convWBf16, convWGm, nhk, NK, ratio, tilesPerGrp, convStrideBlk, convVStrideBlk);
+        }
+        IssueConvInputLoad(convInBf16, convStateGm, qkvGm, nbi, nrs, nhk, NK, ratio, tilesPerGrp, rowElems, convDim, convStateStride, convStrideBlk, convVStrideBlk);
+        set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID2);
+        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+      }
+
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      copy_gm_to_ubuf(in16,
+                      ssmStateGm + static_cast<int64_t>(nrs) * ssmStateStride + static_cast<int64_t>(nhv) * kSsmElems,
+                      0, 1, 1024, 0, 0);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    }
+
+    __ubuf__ float* qPtr = qkvFp32;
+    __ubuf__ float* kPtr = qkvFp32 + kHeadDim;
+    __ubuf__ float* vPtr = qkvFp32 + (2 + r) * kHeadDim;
+    __ubuf__ float* brcDecayH = brcDecayUb + h * 8;
+    __ubuf__ float* brcBetaH  = brcBetaUb  + h * 8;
+    __gm__ StateT* ssmOutBase = ssmStateOutGm +
+        static_cast<int64_t>(wSlotLocal[bi - b0]) * ssmStateStride +
+        static_cast<int64_t>(hv) * kSsmElems;
+
+    vmul(hFp32,        hFp32,        brcDecayH, 128, 1, 1, 0, 8, 8, 0);
+    vmul(hFp32 + 8192, hFp32 + 8192, brcDecayH, 128, 1, 1, 0, 8, 8, 0);
+    pipe_barrier(PIPE_V);
+
+    MatVec128<Fla>(predBuf, hFp32, kPtr, brcKBuf, accBuf);
+
+    vsub(deltaBuf, vPtr, predBuf, 2, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    vmul(deltaBuf, deltaBuf, brcBetaH, 2, 1, 1, 0, 8, 8, 0);
+    pipe_barrier(PIPE_V);
+
+    RankOneUpdate128<Fla>(hFp32, kPtr, deltaBuf, brcKBuf, brcQBuf);
+    pipe_barrier(PIPE_V);
+
+    if (h > 0) {
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    }
+    CastFp32ToState16K<StateT>(out16, hFp32);
+    pipe_barrier(PIPE_V);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    copy_ubuf_to_gm(ssmOutBase, out16, 0, 1, 1024, 0, 0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+    MatVec128<Fla>(predBuf, hFp32, qPtr, brcQBuf, accBuf);
+    vconv_f322bf16r(defReadoutBf16 + defCount * kHeadDim, predBuf, 2, 1, 1, 4, 8);
+    pipe_barrier(PIPE_V);
+
+    defOutB[defCount]  = bi;
+    defOutHv[defCount] = hv;
+    defCount += 1;
+
+    if (nextStartsNewGrp) {
+      const int32_t nhk = hHk[h + 1];
+      const int32_t nbi = hBi[h + 1];
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+      ComputeConvAndNorm<Fla>(convWBf16, convInBf16, convOutBf16, qkvFp32, accBuf,
+                              sumZeroBuf, brcNormBuf, brcQBuf, brcKBuf, tilesPerGrp, rowElems);
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+      wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+      IssueConvStores(convOutGm, convStateOutGm, convOutBf16, convInBf16,
+                      nbi, wSlotLocal[nbi - b0], nhk, NK, ratio, tilesPerGrp, rowElems,
+                      convDim, convStateStride, convStrideBlk, convVStrideBlk);
+      set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+    }
+
+    if (defCount == kDeferredCap && hasNext) {
+      BatchedRmsNormSilu(defCount, defOutBf16, defReadoutBf16, defZBf16,
+                         normWFp32, hFp32, sumZeroBuf, brcNormBuf);
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+      StoreCoalescedOut(outGm, defOutBf16, defOutB, defOutHv, defCount, vWidth);
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+      defCount = 0;
+      const int32_t rem = totalOwnedHeads - (h + 1);
+      const int32_t zCnt = rem < kDeferredCap ? rem : kDeferredCap;
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
+      LoadCoalescedZ(defZBf16, zGm, hBi, hHv, h + 1, zCnt, vWidth);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+    }
+  }
+
+  if (defCount > 0) {
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+    BatchedRmsNormSilu(defCount, defOutBf16, defReadoutBf16, defZBf16,
+                       normWFp32, hFp32, sumZeroBuf, brcNormBuf);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    StoreCoalescedOut(outGm, defOutBf16, defOutB, defOutHv, defCount, vWidth);
+  }
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+  wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+  wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID2);
+  pipe_barrier(PIPE_ALL);
+}
+
+template <bool Fla, typename StateT>
+__aicore__ inline void RunSplitIndicesLowPrec(
+    __gm__ bfloat16_t* qkvGm,
+    __gm__ bfloat16_t* zGm,
+    __gm__ bfloat16_t* bGm,
+    __gm__ bfloat16_t* aGm,
+    __gm__ bfloat16_t* convWGm,
+    __gm__ bfloat16_t* convStateGm,
+    __gm__ float* aLogGm,
+    __gm__ float* dtBiasGm,
+    __gm__ StateT* ssmStateGm,
+    __gm__ int32_t* readIdxGm,
+    __gm__ int32_t* writeIdxGm,
+    __gm__ bfloat16_t* normWGm,
+    __gm__ bfloat16_t* convOutGm,
+    __gm__ bfloat16_t* convStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
+    __gm__ bfloat16_t* outGm,
+    int32_t B,
+    int32_t NK,
+    int32_t NV) {
+  set_mask_norm();
+  set_vector_mask(-1, -1);
+
+  const int32_t coreIdx = static_cast<int32_t>(get_block_idx());
+  const int32_t coreNum = static_cast<int32_t>(get_block_num());
+  const int32_t ratio = NV / NK;
+  const int32_t convDim = (2 * NK + NV) * kHeadDim;
+  const int32_t convTiles = convDim / kHeadDim;
+  const int32_t convStrideBlk = (convDim - kHeadDim) * 2 / 32;
+  const int32_t convStateStride = 3 * convDim;
+  const int32_t ssmStateStride = NV * kSsmElems;
+  const int32_t vWidth = NV * kHeadDim;
+
+  AscendC::TPipe pipe;
+  AscendC::TBuf<AscendC::TPosition::VECCALC> ubBuf;
+  pipe.InitBuffer(ubBuf, 195584);
+  __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(ubBuf.Get<uint8_t>().GetPhyAddr());
+
+  __ubuf__ float*  hFp32         = reinterpret_cast<__ubuf__ float*>(ub + 0);       // 64 KB
+  __ubuf__ StateT* in16          = reinterpret_cast<__ubuf__ StateT*>(ub + 65536);  // 32 KB
+  __ubuf__ StateT* out16         = reinterpret_cast<__ubuf__ StateT*>(ub + 98304);  // 32 KB
+  __ubuf__ float* accBuf         = reinterpret_cast<__ubuf__ float*>(ub + 131328);
+  __ubuf__ float* brcKBuf        = reinterpret_cast<__ubuf__ float*>(ub + 147968);
+  __ubuf__ float* brcQBuf        = reinterpret_cast<__ubuf__ float*>(ub + 152064);
+  __ubuf__ float* qkFp32         = reinterpret_cast<__ubuf__ float*>(ub + 156160);
+  __ubuf__ float* vFp32          = reinterpret_cast<__ubuf__ float*>(ub + 157184);
+  __ubuf__ float* predBuf        = reinterpret_cast<__ubuf__ float*>(ub + 157696);
+  __ubuf__ float* deltaBuf       = reinterpret_cast<__ubuf__ float*>(ub + 158464);
+  __ubuf__ bfloat16_t* qkBf16    = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 158976);
+  __ubuf__ bfloat16_t* vBf16     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 159488);
+  __ubuf__ float* normWFp32      = reinterpret_cast<__ubuf__ float*>(ub + 159744);
+  __ubuf__ bfloat16_t* normWBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 160256);
+  __ubuf__ bfloat16_t* defReadoutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 160512);
+  __ubuf__ bfloat16_t* defZBf16       = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 164608);
+  __ubuf__ bfloat16_t* defOutBf16     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 168704);
+
+  __ubuf__ int32_t* readIdxUb    = reinterpret_cast<__ubuf__ int32_t*>(ub + 172800);
+  __ubuf__ int32_t* writeIdxUb   = reinterpret_cast<__ubuf__ int32_t*>(ub + 173056);
+  __ubuf__ float* aLogUb         = reinterpret_cast<__ubuf__ float*>(ub + 173312);
+  __ubuf__ float* dtBiasUb       = reinterpret_cast<__ubuf__ float*>(ub + 173568);
+  __ubuf__ bfloat16_t* aGrpBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 173824);
+  __ubuf__ bfloat16_t* bGrpBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 173952);
+  __ubuf__ float* aGrpFp32       = reinterpret_cast<__ubuf__ float*>(ub + 174080);
+  __ubuf__ float* bGrpFp32       = reinterpret_cast<__ubuf__ float*>(ub + 174336);
+  __ubuf__ float* aLogGrpFp32    = reinterpret_cast<__ubuf__ float*>(ub + 174592);
+  __ubuf__ float* dtGrpFp32      = reinterpret_cast<__ubuf__ float*>(ub + 174848);
+  __ubuf__ float* decayUb        = reinterpret_cast<__ubuf__ float*>(ub + 175104);
+  __ubuf__ float* betaUb         = reinterpret_cast<__ubuf__ float*>(ub + 175360);
+  __ubuf__ float* gateTmp0       = reinterpret_cast<__ubuf__ float*>(ub + 175616);
+  __ubuf__ float* gateTmp1       = reinterpret_cast<__ubuf__ float*>(ub + 175872);
+  __ubuf__ float* ones64         = reinterpret_cast<__ubuf__ float*>(ub + 176128);
+  __ubuf__ float* twenty64       = reinterpret_cast<__ubuf__ float*>(ub + 176384);
+  __ubuf__ float* sumZeroBuf     = reinterpret_cast<__ubuf__ float*>(ub + 176640);
+  __ubuf__ float* brcNormBuf     = reinterpret_cast<__ubuf__ float*>(ub + 176896);
+
+  copy_gm_to_ubuf_align_b32(readIdxUb,  readIdxGm,  0, 1, static_cast<uint32_t>(B * 8),  0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm, 0, 1, static_cast<uint32_t>(B * 8),  0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(aLogUb,     aLogGm,     0, 1, static_cast<uint32_t>(NV * 4), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(dtBiasUb,   dtBiasGm,   0, 1, static_cast<uint32_t>(NV * 4), 0, 0, 0, 0);
+  copy_gm_to_ubuf(normWBf16, normWGm, 0, 1, 8, 0, 0);
+
+  vector_dup(ones64,     1.0f,  1, 1, 1, 8, 8);
+  vector_dup(twenty64,   20.0f, 1, 1, 1, 8, 8);
+  vector_dup(sumZeroBuf, 0.0f,  1, 1, 1, 8, 8);
+
+  set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+  vconv_bf162f32(normWFp32, normWBf16, 2, 1, 1, 8, 4);
+  wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+
+  int32_t rConvSlot[kMaxBatch], wConvSlot[kMaxBatch];
+  int32_t rSsmSlot[kMaxBatch],  wSsmSlot[kMaxBatch];
+  for (int32_t bi = 0; bi < B; ++bi) {
+    rConvSlot[bi] = readIdxUb[bi * 2];
+    wConvSlot[bi] = writeIdxUb[bi * 2];
+    rSsmSlot[bi]  = readIdxUb[bi * 2 + 1];
+    wSsmSlot[bi]  = writeIdxUb[bi * 2 + 1];
+  }
+
+  int32_t batchSplits = 1;
+  if (B > 1 && convTiles < coreNum) {
+    batchSplits = (coreNum + convTiles - 1) / convTiles;
+    if (batchSplits > B) batchSplits = B;
+    if (convTiles == 32 && coreNum == 48 && B >= 3) batchSplits = 3;
+    else if (convTiles == 16 && coreNum == 48 && B >= 3) batchSplits = 3;
+  }
+  const int32_t totalConvTasks = convTiles * batchSplits;
+
+  __ubuf__ bfloat16_t* cWBf16    = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 0);
+  __ubuf__ float*      cWFp32    = reinterpret_cast<__ubuf__ float*>(ub + 1024);
+  __ubuf__ bfloat16_t* cHist     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 4096);
+  __ubuf__ bfloat16_t* cOutBf16  = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 36864);
+  __ubuf__ float*      cAccFp32  = reinterpret_cast<__ubuf__ float*>(ub + 65536);
+  __ubuf__ float*      cInFp32   = reinterpret_cast<__ubuf__ float*>(ub + 81920);
+  __ubuf__ float*      cSiluFp32 = reinterpret_cast<__ubuf__ float*>(ub + 98304);
+
+  int32_t lastConvTile = -1;
+  for (int32_t task = coreIdx; task < totalConvTasks; task += coreNum) {
+    const int32_t cTile = task / batchSplits;
+    const int32_t sIdx  = task % batchSplits;
+    const int32_t bPerS = B / batchSplits;
+    const int32_t bRem  = B % batchSplits;
+    const int32_t bStart = sIdx * bPerS + (sIdx < bRem ? sIdx : bRem);
+    const int32_t bEnd   = bStart + bPerS + (sIdx < bRem ? 1 : 0);
+    const int32_t chOff  = cTile * kHeadDim;
+
+    int32_t validB[kMaxBatch];
+    int32_t M = 0;
+    for (int32_t bi = bStart; bi < bEnd; ++bi) {
+      if (rConvSlot[bi] < 0 || wConvSlot[bi] < 0) continue;
+      validB[M++] = bi;
+    }
+    if (M == 0) continue;
+
+    const int32_t mElems = M * kHeadDim;
+    const uint16_t ubStride = static_cast<uint16_t>((M - 1) * 8);
+    if (cTile != lastConvTile) {
+      copy_gm_to_ubuf(cWBf16, convWGm + chOff, 0, 4, 8, static_cast<uint16_t>(convStrideBlk), 0);
+    }
+    for (int32_t m = 0; m < M; ++m) {
+      const int32_t bi = validB[m];
+      __gm__ bfloat16_t* csPtr = convStateGm + static_cast<int64_t>(rConvSlot[bi]) * convStateStride + chOff;
+      copy_gm_to_ubuf(cHist + m * kHeadDim, csPtr, 0, 3, 8, static_cast<uint16_t>(convStrideBlk), ubStride);
+      copy_gm_to_ubuf(cHist + 3 * mElems + m * kHeadDim, qkvGm + static_cast<int64_t>(bi) * convDim + chOff, 0, 1, 8, 0, 0);
+    }
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+    if (cTile != lastConvTile) {
+      vconv_bf162f32(cWFp32, cWBf16, 8, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
+      lastConvTile = cTile;
+    }
+    const uint8_t rep = static_cast<uint8_t>(2 * M);
+    vconv_bf162f32(cInFp32, cHist, rep, 1, 1, 8, 4);
+    pipe_barrier(PIPE_V);
+    vmul(cAccFp32,      cInFp32,      cWFp32,      M, 1, 1, 1, 16, 16, 0);
+    vmul(cAccFp32 + 64, cInFp32 + 64, cWFp32 + 64, M, 1, 1, 1, 16, 16, 0);
+    pipe_barrier(PIPE_V);
+    for (int32_t k = 1; k < 4; ++k) {
+      vconv_bf162f32(cInFp32, cHist + k * mElems, rep, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
+      vmla(cAccFp32,      cInFp32,      cWFp32 + k * 128,      M, 1, 1, 1, 16, 16, 0);
+      vmla(cAccFp32 + 64, cInFp32 + 64, cWFp32 + k * 128 + 64, M, 1, 1, 1, 16, 16, 0);
+      pipe_barrier(PIPE_V);
+    }
+    vmuls(cSiluFp32, cAccFp32, -1.0f, rep, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vexp(cSiluFp32, cSiluFp32, rep, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vadds(cSiluFp32, cSiluFp32, 1.0f, rep, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vdiv(cAccFp32, cAccFp32, cSiluFp32, rep, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    vconv_f322bf16r(cOutBf16, cAccFp32, rep, 1, 1, 4, 8);
+
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    for (int32_t m = 0; m < M; ++m) {
+      const int32_t bi = validB[m];
+      copy_ubuf_to_gm(convOutGm + static_cast<int64_t>(bi) * convDim + chOff, cOutBf16 + m * kHeadDim, 0, 1, 8, 0, 0);
+      __gm__ bfloat16_t* csoPtr = convStateOutGm + static_cast<int64_t>(wConvSlot[bi]) * convStateStride + chOff;
+      copy_ubuf_to_gm(csoPtr, cHist + mElems + m * kHeadDim, 0, 3, 8, ubStride, static_cast<uint16_t>(convStrideBlk));
+    }
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+  }
+
+  SyncAllAiv(14);
+
+  const int32_t totalHeads = B * NV;
+  const int32_t baseH  = totalHeads / coreNum;
+  const int32_t extraH = totalHeads % coreNum;
+  const int32_t hStart = coreIdx * baseH + (coreIdx < extraH ? coreIdx : extraH);
+  const int32_t hCount = baseH + (coreIdx < extraH ? 1 : 0);
+  if (hCount <= 0) return;
+
+  const int32_t safeCount = hCount < 64 ? hCount : 64;
+  copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + hStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + hStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
+
+  int32_t vBi[64], vHv[64], vHk[64], vGrp[64], vLi[64];
+  int32_t validCount = 0;
+  for (int32_t i = 0; i < safeCount; ++i) {
+    const int32_t hid = hStart + i;
+    const int32_t bi = hid / NV;
+    const int32_t hv = hid % NV;
+    aLogGrpFp32[i] = aLogUb[hv];
+    dtGrpFp32[i]   = dtBiasUb[hv];
+    if (rSsmSlot[bi] < 0 || wSsmSlot[bi] < 0) {
+      vector_dup(reinterpret_cast<__ubuf__ float*>(defOutBf16), 0.0f, 1, 1, 1, 8, 8);
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
+      copy_ubuf_to_gm(outGm + static_cast<int64_t>(bi) * vWidth + static_cast<int64_t>(hv) * kHeadDim, defOutBf16, 0, 1, 8, 0, 0);
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+      continue;
+    }
+    const int32_t hk = hv / ratio;
+    vBi[validCount] = bi;
+    vHv[validCount] = hv;
+    vHk[validCount] = hk;
+    vGrp[validCount] = bi * NK + hk;
+    vLi[validCount] = i;
+    ++validCount;
+  }
+  set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+  wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+  vconv_bf162f32(aGrpFp32, aGrpBf16, 1, 1, 1, 8, 4);
+  vconv_bf162f32(bGrpFp32, bGrpBf16, 1, 1, 1, 8, 4);
+  pipe_barrier(PIPE_V);
+  ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32, gateTmp0, gateTmp1, ones64, twenty64);
+  set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+
+  if (validCount == 0) {
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
+  copy_gm_to_ubuf(in16,
+                  ssmStateGm + static_cast<int64_t>(rSsmSlot[vBi[0]]) * ssmStateStride +
+                      static_cast<int64_t>(vHv[0]) * kSsmElems,
+                  0, 1, 1024, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+  wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+  float decayReg[64], betaReg[64];
+  for (int32_t i = 0; i < validCount; ++i) {
+    decayReg[i] = decayUb[vLi[i]];
+    betaReg[i]  = betaUb[vLi[i]];
+  }
+
+  int32_t cachedQkGrp = -1;
+  int32_t defCount = 0;
+  int32_t defOutB[kDeferredCap], defOutHv[kDeferredCap];
+
+  for (int32_t k = 0; k < validCount; ++k) {
+    const int32_t bi = vBi[k];
+    const int32_t hv = vHv[k];
+    const int32_t hk = vHk[k];
+    const bool loadQk = (vGrp[k] != cachedQkGrp);
+    const bool hasNext = (k + 1 < validCount);
+
+    if (k > 0) wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
+    if (loadQk) {
+      copy_gm_to_ubuf(qkBf16,            convOutGm + static_cast<int64_t>(bi) * convDim + hk * kHeadDim, 0, 1, 8, 0, 0);
+      copy_gm_to_ubuf(qkBf16 + kHeadDim, convOutGm + static_cast<int64_t>(bi) * convDim + (NK + hk) * kHeadDim, 0, 1, 8, 0, 0);
+    }
+    copy_gm_to_ubuf(vBf16, convOutGm + static_cast<int64_t>(bi) * convDim + (2 * NK + hv) * kHeadDim, 0, 1, 8, 0, 0);
+    copy_gm_to_ubuf(defZBf16 + defCount * kHeadDim, zGm + static_cast<int64_t>(bi) * vWidth + static_cast<int64_t>(hv) * kHeadDim, 0, 1, 8, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    if (loadQk) vconv_bf162f32(qkFp32, qkBf16, 4, 1, 1, 8, 4);
+    vconv_bf162f32(vFp32, vBf16, 2, 1, 1, 8, 4);
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
+    pipe_barrier(PIPE_V);
+    if (loadQk) {
+      NormalizeQkPair<Fla>(qkFp32, accBuf, sumZeroBuf, brcNormBuf, brcQBuf, brcKBuf);
+      cachedQkGrp = vGrp[k];
+    }
+
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    CastState16KToFp32<StateT>(hFp32, in16);
+    pipe_barrier(PIPE_V);
+    if (hasNext) {
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      copy_gm_to_ubuf(in16,
+                      ssmStateGm + static_cast<int64_t>(rSsmSlot[vBi[k + 1]]) * ssmStateStride +
+                          static_cast<int64_t>(vHv[k + 1]) * kSsmElems,
+                      0, 1, 1024, 0, 0);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    }
+
+    float decay = decayReg[k];
+    float beta  = betaReg[k];
+    vmuls(hFp32,        hFp32,        decay, 128, 1, 1, 8, 8);
+    vmuls(hFp32 + 8192, hFp32 + 8192, decay, 128, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    MatVec128<Fla>(predBuf, hFp32, qkFp32 + kHeadDim, brcKBuf, accBuf);
+    vsub(deltaBuf, vFp32, predBuf, 2, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    vmuls(deltaBuf, deltaBuf, beta, 2, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    RankOneUpdate128<Fla>(hFp32, qkFp32 + kHeadDim, deltaBuf, brcKBuf, brcQBuf);
+    pipe_barrier(PIPE_V);
+
+    if (k > 0) {
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    }
+    CastFp32ToState16K<StateT>(out16, hFp32);
+    pipe_barrier(PIPE_V);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+    copy_ubuf_to_gm(ssmStateOutGm + static_cast<int64_t>(wSsmSlot[bi]) * ssmStateStride + static_cast<int64_t>(hv) * kSsmElems, out16, 0, 1, 1024, 0, 0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+    MatVec128<Fla>(predBuf, hFp32, qkFp32, brcQBuf, accBuf);
+    vconv_f322bf16r(defReadoutBf16 + defCount * kHeadDim, predBuf, 2, 1, 1, 4, 8);
+    pipe_barrier(PIPE_V);
+
+    defOutB[defCount] = bi;
+    defOutHv[defCount] = hv;
+    defCount += 1;
+
+    if (defCount == kDeferredCap && hasNext) {
+      BatchedRmsNormSilu(defCount, defOutBf16, defReadoutBf16, defZBf16, normWFp32, hFp32, sumZeroBuf, brcNormBuf);
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+      StoreCoalescedOut(outGm, defOutBf16, defOutB, defOutHv, defCount, vWidth);
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+      defCount = 0;
+    }
+  }
+
+  if (defCount > 0) {
+    BatchedRmsNormSilu(defCount, defOutBf16, defReadoutBf16, defZBf16, normWFp32, hFp32, sumZeroBuf, brcNormBuf);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    StoreCoalescedOut(outGm, defOutBf16, defOutB, defOutHv, defCount, vWidth);
+  }
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+  wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID6);
+  pipe_barrier(PIPE_ALL);
+}
+
 }  // namespace mega_gdn_opt
 
 #endif  // MEGA_GDN_DECODE_OPT_KERNEL_H_

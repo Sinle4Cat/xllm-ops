@@ -736,14 +736,24 @@ AICORE PTO_INLINE void paired_vec_finish(
   }
 }
 
-template <int32_t D, int32_t C, bool StoreFinalStateCache>
+template <typename A, typename B>
+struct IsSameCacheT {
+  static constexpr bool value = false;
+};
+template <typename A>
+struct IsSameCacheT<A, A> {
+  static constexpr bool value = true;
+};
+
+template <int32_t D, int32_t C, bool StoreFinalStateCache, typename StateCacheT = float>
 AICORE PTO_INLINE void paired_vec_store_final(
-    __gm__ ComputeT *FS_handle, __gm__ float *final_state_cache,
+    __gm__ ComputeT *FS_handle, __gm__ StateCacheT *final_state_cache,
     __gm__ int32_t *state_indices, int64_t head, int32_t H,
     int32_t vid, int32_t state_index_stride, int64_t state_cache_slots,
     int64_t output_final_state,
     TileUbDataND<float, C / 2, D, C / 2, D> &state_ub,
-    TileUbDataND<ComputeT, C / 2, D, C / 2, D> &state_half)
+    TileUbDataND<ComputeT, C / 2, D, C / 2, D> &state_half,
+    int32_t state_half_addr)
 {
   if (output_final_state == 0) return;
   constexpr int32_t HalfC = C / 2;
@@ -752,8 +762,6 @@ AICORE PTO_INLINE void paired_vec_store_final(
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   if constexpr (StoreFinalStateCache) {
-    TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
-    pipe_barrier(PIPE_V);
     const int32_t state_index = state_indices[0] * state_index_stride;
     if (state_index >= 0 && state_index < state_cache_slots) {
       const int64_t cache_offset =
@@ -761,9 +769,25 @@ AICORE PTO_INLINE void paired_vec_store_final(
           vid * HalfC * D;
       GmShape2D cache_shape(HalfC, D);
       GmStride2D cache_stride(D);
-      GmTensor2D<float> cache_global(final_state_cache + cache_offset,
-                                     cache_shape, cache_stride);
-      TSTORE(cache_global, state_ub);
+      GmTensor2D<StateCacheT> cache_global(final_state_cache + cache_offset,
+                                           cache_shape, cache_stride);
+      if constexpr (IsSameCacheT<StateCacheT, float>::value) {
+        TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        TSTORE(cache_global, state_ub);
+      } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
+        TSTORE(cache_global, state_half);
+      } else {
+        TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+        pipe_barrier(PIPE_V);
+        TileUbDataND<StateCacheT, HalfC, D, HalfC, D> state_cast;
+        TASSIGN(state_cast, state_half_addr);
+        TCVT(state_cast, state_ub, pto::RoundMode::CAST_RINT);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        TSTORE(cache_global, state_cast);
+      }
     }
   } else {
     const int64_t fs_offset = head * DD + vid * HalfC * D;
@@ -784,7 +808,8 @@ AICORE PTO_INLINE void paired_vec_store_final(
 
 template <int32_t HiddenSize, int32_t ChunkSize,
           bool StoreFinalStateCache = false,
-          bool LoadInitialStateCache = false>
+          bool LoadInitialStateCache = false,
+          typename StateCacheT = float>
 AICORE void chunk_h_kernel(
     __gm__ ComputeT *Q_handle, __gm__ ComputeT *K_handle,
     __gm__ ComputeT *W_handle, __gm__ ComputeT *U_handle,
@@ -801,9 +826,9 @@ AICORE void chunk_h_kernel(
     uint32_t precompute_qs,
     __gm__ int32_t *h_o_ready_handle,
     uint64_t ffts_addr,
-    __gm__ float *initial_state_cache,
+    __gm__ StateCacheT *initial_state_cache,
     __gm__ int32_t *initial_state_indices,
-    __gm__ float *final_state_cache,
+    __gm__ StateCacheT *final_state_cache,
     __gm__ int32_t *state_indices,
     int32_t state_index_stride,
     int64_t state_cache_slots)
@@ -1479,14 +1504,14 @@ AICORE void chunk_h_kernel(
 #endif
     }
 
-    paired_vec_store_final<D, C, StoreFinalStateCache>(
+    paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
         FS_handle, final_state_cache, state_indices, head0, H, vid,
         state_index_stride, state_cache_slots, output_final_state, s_ub,
-        s_ub_half);
-    paired_vec_store_final<D, C, StoreFinalStateCache>(
+        s_ub_half, S_UB_HALF);
+    paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
         FS_handle, final_state_cache, state_indices, head1, H, vid,
         state_index_stride, state_cache_slots, output_final_state, s_alt_ub,
-        s_ub_half);
+        s_ub_half, S_UB_HALF);
 #ifndef MEGA_STOP_AFTER_H
     ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (7 << 8));
 #endif
@@ -1575,16 +1600,37 @@ AICORE void chunk_h_kernel(
 #endif
           GmShape2D cache_shape(HalfC, D);
           GmStride2D cache_stride(D);
-          GmTensor2D<float> cache_global(initial_state_cache + cache_offset,
-                                         cache_shape, cache_stride);
-          DynVecTile<float, HalfC, D> cache_load(HalfC, D);
-          TASSIGN(cache_load, S_UB);
-          TLOAD(cache_load, cache_global);
-          set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-          wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-          // Match the standalone FP32 cache -> BF16 initial-state boundary.
-          TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
-          TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+          GmTensor2D<StateCacheT> cache_global(initial_state_cache + cache_offset,
+                                               cache_shape, cache_stride);
+          if constexpr (IsSameCacheT<StateCacheT, float>::value) {
+            DynVecTile<float, HalfC, D> cache_load(HalfC, D);
+            TASSIGN(cache_load, S_UB);
+            TLOAD(cache_load, cache_global);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+          } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
+            DynVecTile<ComputeT, HalfC, D> cache_load(HalfC, D);
+            TASSIGN(cache_load, S_UB_HALF);
+            TLOAD(cache_load, cache_global);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+          } else {
+            DynVecTile<StateCacheT, HalfC, D> cache_load(HalfC, D);
+            TASSIGN(cache_load, S_UB_HALF);
+            TLOAD(cache_load, cache_global);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
+            TASSIGN(s_ub_cast, S_UB_HALF);
+            TCVT(s_ub, s_ub_cast, pto::RoundMode::CAST_NONE);
+            pipe_barrier(PIPE_V);
+            TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+            pipe_barrier(PIPE_V);
+            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+          }
         } else {
           TEXPANDS(s_ub, 0.0f);
           TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_NONE);
@@ -2107,8 +2153,6 @@ AICORE void chunk_h_kernel(
       wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
       int64_t fs_offset = (seq_idx * H + head) * DD;
       if constexpr (StoreFinalStateCache) {
-        TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
-        pipe_barrier(PIPE_V);
         const int32_t state_index =
             state_indices[seq_idx] * state_index_stride;
         if (state_index >= 0 && state_index < state_cache_slots) {
@@ -2117,11 +2161,31 @@ AICORE void chunk_h_kernel(
               vid * HalfC * D;
           GmShape2D cache_shape(HalfC, D);
           GmStride2D cache_stride(D);
-          GmTensor2D<float> cache_global(final_state_cache + cache_offset,
-                                        cache_shape, cache_stride);
-          DynVecTile<float, HalfC, D> cache_store(HalfC, D);
-          TASSIGN(cache_store, S_UB);
-          TSTORE(cache_global, cache_store);
+          GmTensor2D<StateCacheT> cache_global(final_state_cache + cache_offset,
+                                               cache_shape, cache_stride);
+          if constexpr (IsSameCacheT<StateCacheT, float>::value) {
+            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            DynVecTile<float, HalfC, D> cache_store(HalfC, D);
+            TASSIGN(cache_store, S_UB);
+            TSTORE(cache_global, cache_store);
+          } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
+            DynVecTile<ComputeT, HalfC, D> cache_store(HalfC, D);
+            TASSIGN(cache_store, S_UB_HALF);
+            TSTORE(cache_global, cache_store);
+          } else {
+            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            pipe_barrier(PIPE_V);
+            TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
+            TASSIGN(s_ub_cast, S_UB_HALF);
+            TCVT(s_ub_cast, s_ub, pto::RoundMode::CAST_RINT);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            DynVecTile<StateCacheT, HalfC, D> cache_store(HalfC, D);
+            TASSIGN(cache_store, S_UB_HALF);
+            TSTORE(cache_global, cache_store);
+          }
         }
       } else {
         GmShape2D fs_shape(HalfC, D);

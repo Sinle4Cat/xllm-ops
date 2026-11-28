@@ -370,6 +370,22 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   tiling.set_total_tokens(tokens);
   tiling.set_ffts_addr(ffts_addr);
 
+  const auto* ssm_cache_desc = context->GetInputDesc(SSM_CACHE_INDEX);
+  if (ssm_cache_desc == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const ge::DataType ssm_cache_dtype = ssm_cache_desc->GetDataType();
+  uint64_t state_tiling_key = 100;
+  if (ssm_cache_dtype == ge::DT_FLOAT) {
+    state_tiling_key = 100;
+  } else if (ssm_cache_dtype == ge::DT_FLOAT16) {
+    state_tiling_key = 101;
+  } else if (ssm_cache_dtype == ge::DT_BF16) {
+    state_tiling_key = 102;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+  context->SetTilingKey(state_tiling_key);
   context->SetBlockDim(block_dim);
   if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
     return ge::GRAPH_FAILED;

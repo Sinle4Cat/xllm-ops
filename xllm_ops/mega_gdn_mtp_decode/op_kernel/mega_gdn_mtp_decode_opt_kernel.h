@@ -374,7 +374,76 @@ __aicore__ inline void InitStaticParams(__gm__ bfloat16_t* normWGm,
 //   5. Immediately launch MTE3 checkpoint store of hDst + MTE2 next-head prefetch on last token!
 //   6. ro_t     = hDst^T * q_t            (overlaps with MTE3 store of hDst!)
 // ============================================================================
-template <bool Fla>
+template <typename A, typename B>
+struct IsSameType {
+  static constexpr bool value = false;
+};
+template <typename A>
+struct IsSameType<A, A> {
+  static constexpr bool value = true;
+};
+
+template <typename StateT>
+__aicore__ inline void LoadState16K(__ubuf__ float* dstFp32Buf, __gm__ StateT* srcGm) {
+  if constexpr (IsSameType<StateT, float>::value) {
+    copy_gm_to_ubuf(dstFp32Buf, srcGm, 0, 1, 2048, 0, 0);
+  } else {
+    // Load 32 KB (1024 blocks) into upper half of the 64 KB hBuf
+    auto* dst16 = reinterpret_cast<__ubuf__ StateT*>(dstFp32Buf) + kSsmElems;
+    copy_gm_to_ubuf(dst16, srcGm, 0, 1, 1024, 0, 0);
+  }
+}
+
+template <typename StateT>
+__aicore__ inline void UnpackState16KInPlace(__ubuf__ float* hBuf, __ubuf__ float* accBuf) {
+  if constexpr (!IsSameType<StateT, float>::value) {
+    // Upper half [32KB..64KB) holds 16384 StateT; accBuf (16 KB) is 100% free before MatVec128.
+    auto* src16  = reinterpret_cast<__ubuf__ StateT*>(hBuf) + kSsmElems;
+    auto* accU16 = reinterpret_cast<__ubuf__ uint16_t*>(accBuf);
+    auto* hiU16  = reinterpret_cast<__ubuf__ uint16_t*>(src16 + 8192);
+    // 1) Copy upper 8192 StateT (16 KB) into accBuf (64 repeats x 128 u16 = 8192 u16)
+    vor(accU16, hiU16, hiU16, 64, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    // 2) Convert lower 8192 StateT -> hBuf[0..8192) (100% disjoint!)
+    // 3) Convert upper 8192 StateT from accBuf -> hBuf[8192..16384) (100% disjoint!)
+    if constexpr (IsSameType<StateT, bfloat16_t>::value) {
+      vconv_bf162f32(hBuf,        src16,                                     128, 1, 1, 8, 4);
+      vconv_bf162f32(hBuf + 8192, reinterpret_cast<__ubuf__ bfloat16_t*>(accBuf), 128, 1, 1, 8, 4);
+    } else {
+      vconv_f162f32(hBuf,        src16,                                     128, 1, 1, 8, 4);
+      vconv_f162f32(hBuf + 8192, reinterpret_cast<__ubuf__ half*>(accBuf),  128, 1, 1, 8, 4);
+    }
+    pipe_barrier(PIPE_V);
+  }
+}
+
+template <typename StateT>
+__aicore__ inline void StoreState16KViaAcc(__gm__ StateT* dstGm, __ubuf__ float* srcFp32, __ubuf__ float* accBuf) {
+  auto* accState = reinterpret_cast<__ubuf__ StateT*>(accBuf);
+  if constexpr (IsSameType<StateT, bfloat16_t>::value) {
+    vconv_f322bf16r(accState, srcFp32, 128, 1, 1, 4, 8);
+  } else {
+    vconv_f322f16r(accState, srcFp32, 128, 1, 1, 4, 8);
+  }
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
+  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
+  copy_ubuf_to_gm(dstGm, accState, 0, 1, 512, 0, 0);
+  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+
+  if constexpr (IsSameType<StateT, bfloat16_t>::value) {
+    vconv_f322bf16r(accState, srcFp32 + 8192, 128, 1, 1, 4, 8);
+  } else {
+    vconv_f322f16r(accState, srcFp32 + 8192, 128, 1, 1, 4, 8);
+  }
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
+  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID7);
+  copy_ubuf_to_gm(dstGm + 8192, accState, 0, 1, 512, 0, 0);
+  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+}
+
+template <bool Fla, typename StateT = float>
 __aicore__ inline void RunOneTokenStep(
     __ubuf__ float* hSrc,
     __ubuf__ float* hDst,
@@ -384,7 +453,7 @@ __aicore__ inline void RunOneTokenStep(
     bool waitLoadSrc,
     bool waitStoreDst,
     bool prefetchNextOnLast,
-    __gm__ float* nextHInitGm,
+    __gm__ StateT* nextHInitGm,
     bool signalStoreToMte2,
     bool signalStoreToV,
     bool signalLastToMte2,
@@ -394,13 +463,14 @@ __aicore__ inline void RunOneTokenStep(
     float decayVal,
     float betaVal,
     __ubuf__ bfloat16_t* roBf16Row,
-    __gm__ float* ssmCheckpointDstGm) {
+    __gm__ StateT* ssmCheckpointDstGm) {
   auto* accBuf  = reinterpret_cast<__ubuf__ float*>(kUbAcc);
   auto* predBuf = reinterpret_cast<__ubuf__ float*>(kUbPred);
   auto* brcVec  = reinterpret_cast<__ubuf__ float*>(kUbBrcVec);
 
   if (waitLoadSrc) {
     wait_flag(PIPE_MTE2, PIPE_V, srcEv);
+    UnpackState16KInPlace<StateT>(hSrc, accBuf);
   }
 
   // Step 1: pred_raw = hSrc^T * k_t (hSrc is read-only; hDst MTE3 store keeps draining!)
@@ -420,8 +490,10 @@ __aicore__ inline void RunOneTokenStep(
   pipe_barrier(PIPE_V);
 
   // Step 3: Deferred MTE3 wait right before first write to hDst (+1.0 us extra MTE3 hiding!)
-  if (waitStoreDst) {
-    wait_flag(PIPE_MTE3, PIPE_V, dstEv);
+  if constexpr (IsSameType<StateT, float>::value) {
+    if (waitStoreDst) {
+      wait_flag(PIPE_MTE3, PIPE_V, dstEv);
+    }
   }
 
   // Step 4: hDst = k_t * delta^T (2R/1W vmul) + decay * hSrc (2R/1W vaxpy, 0 bank conflict!)
@@ -449,41 +521,52 @@ __aicore__ inline void RunOneTokenStep(
   if (prefetchNextOnLast) {
     set_flag(PIPE_V, PIPE_MTE2, srcEv);
     wait_flag(PIPE_V, PIPE_MTE2, srcEv);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, srcEv);
-    copy_gm_to_ubuf(hSrc, nextHInitGm, 0, 1, 2048, 0, 0);
+    if constexpr (IsSameType<StateT, float>::value) {
+      wait_flag(PIPE_MTE3, PIPE_MTE2, srcEv);
+    }
+    LoadState16K<StateT>(hSrc, nextHInitGm);
     set_flag(PIPE_MTE2, PIPE_V, srcEv);
   }
 
-  // Step 5: Immediately stream hDst checkpoint to GM (overlaps with Q readout + next token's pred!)
-  set_flag(PIPE_V, PIPE_MTE3, dstEv);
-  wait_flag(PIPE_V, PIPE_MTE3, dstEv);
-  copy_ubuf_to_gm(ssmCheckpointDstGm, hDst, 0, 1, 2048, 0, 0);
-  if (signalStoreToMte2 || signalLastToMte2) {
-    set_flag(PIPE_MTE3, PIPE_MTE2, dstEv);
-  } else if (signalStoreToV) {
-    set_flag(PIPE_MTE3, PIPE_V, dstEv);
-  }
+  if constexpr (IsSameType<StateT, float>::value) {
+    // Step 5: Immediately stream hDst checkpoint to GM (overlaps with Q readout + next token's pred!)
+    set_flag(PIPE_V, PIPE_MTE3, dstEv);
+    wait_flag(PIPE_V, PIPE_MTE3, dstEv);
+    copy_ubuf_to_gm(ssmCheckpointDstGm, hDst, 0, 1, 2048, 0, 0);
+    if (signalStoreToMte2 || signalLastToMte2) {
+      set_flag(PIPE_MTE3, PIPE_MTE2, dstEv);
+    } else if (signalStoreToV) {
+      set_flag(PIPE_MTE3, PIPE_V, dstEv);
+    }
 
-  // Step 6: Readout = hDst^T * q_t (brcVec already holds brcQ for Fla!)
-  MatVec128<Fla>(predBuf, hDst, qRow, brcVec, accBuf);
-  vconv_f322bf16r(roBf16Row, predBuf, 2, 1, 1, 4, 8);
-  pipe_barrier(PIPE_V);
+    // Step 6: Readout = hDst^T * q_t (brcVec already holds brcQ for Fla!)
+    MatVec128<Fla>(predBuf, hDst, qRow, brcVec, accBuf);
+    vconv_f322bf16r(roBf16Row, predBuf, 2, 1, 1, 4, 8);
+    pipe_barrier(PIPE_V);
+  } else {
+    // Step 5 (low-prec): Readout = hDst^T * q_t first while accBuf is used for MatVec,
+    // then stream hDst checkpoint to GM via 2 x 16 KB cast-and-store in accBuf (hDst stays FP32!)
+    MatVec128<Fla>(predBuf, hDst, qRow, brcVec, accBuf);
+    vconv_f322bf16r(roBf16Row, predBuf, 2, 1, 1, 4, 8);
+    pipe_barrier(PIPE_V);
+    StoreState16KViaAcc<StateT>(ssmCheckpointDstGm, hDst, accBuf);
+  }
 }
 
-template <bool Fla, int32_t StaticS>
+template <bool Fla, int32_t StaticS, typename StateT = float>
 __aicore__ inline int32_t RunHeadRecurrent(
     int32_t S,
     int32_t initBuf,
     bool prevHeadStoredOtherBuf,
     bool hasNextHead,
     bool nextIsNewGroup,
-    __gm__ float* nextHInitGm,
+    __gm__ StateT* nextHInitGm,
     __ubuf__ float* qBaseFp32,
     __ubuf__ float* kBaseFp32,
     __ubuf__ bfloat16_t* vBaseBf16,
     const float* headDecay,
     const float* headBeta,
-    __gm__ float* ssmWriteBaseGm,
+    __gm__ StateT* ssmWriteBaseGm,
     int64_t ssmCpStepElems) {
   auto* h0      = reinterpret_cast<__ubuf__ float*>(kUbH0);
   auto* h1      = reinterpret_cast<__ubuf__ float*>(kUbH1);
@@ -493,25 +576,25 @@ __aicore__ inline int32_t RunHeadRecurrent(
 
   if constexpr (StaticS == 4) {
     if (initBuf == 0) {
-      RunOneTokenStep<Fla>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
+      RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           true, prevHeadStoredOtherBuf, false, nullptr,
           false, true, false,
           qBaseFp32 + 0 * 128, kBaseFp32 + 0 * 128, vBaseBf16 + 0 * 128,
           headDecay[0], headBeta[0], roCache + 0 * 128,
           ssmWriteBaseGm + 0 * ssmCpStepElems);
-      RunOneTokenStep<Fla>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
+      RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           false, false, false, nullptr,
           false, true, false,
           qBaseFp32 + 1 * 128, kBaseFp32 + 1 * 128, vBaseBf16 + 1 * 128,
           headDecay[1], headBeta[1], roCache + 1 * 128,
           ssmWriteBaseGm + 1 * ssmCpStepElems);
-      RunOneTokenStep<Fla>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
+      RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           false, true, false, nullptr,
           hasNextHead || nextIsNewGroup, false, false,
           qBaseFp32 + 2 * 128, kBaseFp32 + 2 * 128, vBaseBf16 + 2 * 128,
           headDecay[2], headBeta[2], roCache + 2 * 128,
           ssmWriteBaseGm + 2 * ssmCpStepElems);
-      RunOneTokenStep<Fla>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
+      RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           false, true, hasNextHead, nextHInitGm,
           false, hasNextHead, nextIsNewGroup,
           qBaseFp32 + 3 * 128, kBaseFp32 + 3 * 128, vBaseBf16 + 3 * 128,
@@ -519,25 +602,25 @@ __aicore__ inline int32_t RunHeadRecurrent(
           ssmWriteBaseGm + 3 * ssmCpStepElems);
       return 1;
     } else {
-      RunOneTokenStep<Fla>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
+      RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           true, prevHeadStoredOtherBuf, false, nullptr,
           false, true, false,
           qBaseFp32 + 0 * 128, kBaseFp32 + 0 * 128, vBaseBf16 + 0 * 128,
           headDecay[0], headBeta[0], roCache + 0 * 128,
           ssmWriteBaseGm + 0 * ssmCpStepElems);
-      RunOneTokenStep<Fla>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
+      RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           false, false, false, nullptr,
           false, true, false,
           qBaseFp32 + 1 * 128, kBaseFp32 + 1 * 128, vBaseBf16 + 1 * 128,
           headDecay[1], headBeta[1], roCache + 1 * 128,
           ssmWriteBaseGm + 1 * ssmCpStepElems);
-      RunOneTokenStep<Fla>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
+      RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
           false, true, false, nullptr,
           hasNextHead || nextIsNewGroup, false, false,
           qBaseFp32 + 2 * 128, kBaseFp32 + 2 * 128, vBaseBf16 + 2 * 128,
           headDecay[2], headBeta[2], roCache + 2 * 128,
           ssmWriteBaseGm + 2 * ssmCpStepElems);
-      RunOneTokenStep<Fla>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
+      RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
           false, true, hasNextHead, nextHInitGm,
           false, hasNextHead, nextIsNewGroup,
           qBaseFp32 + 3 * 128, kBaseFp32 + 3 * 128, vBaseBf16 + 3 * 128,
@@ -558,14 +641,14 @@ __aicore__ inline int32_t RunHeadRecurrent(
       const bool sigV = (!isLast && !isSecLast) || (isLast && hasNextHead);
 
       if (srcBuf == 0) {
-        RunOneTokenStep<Fla>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
+        RunOneTokenStep<Fla, StateT>(h0, h1, deltaH1, EVENT_ID0, EVENT_ID1,
             waitLoad, waitStore, prefNext, nextHInitGm,
             sigMte2, sigV, sigLastMte2,
             qBaseFp32 + t * 128, kBaseFp32 + t * 128, vBaseBf16 + t * 128,
             headDecay[t], headBeta[t], roCache + t * 128,
             ssmWriteBaseGm + static_cast<int64_t>(t) * ssmCpStepElems);
       } else {
-        RunOneTokenStep<Fla>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
+        RunOneTokenStep<Fla, StateT>(h1, h0, deltaH0, EVENT_ID1, EVENT_ID0,
             waitLoad, waitStore, prefNext, nextHInitGm,
             sigMte2, sigV, sigLastMte2,
             qBaseFp32 + t * 128, kBaseFp32 + t * 128, vBaseBf16 + t * 128,
@@ -583,7 +666,7 @@ __aicore__ inline int32_t RunHeadRecurrent(
 //   - Multi-Batch Upfront Conv1d (when all G groups fit in kUbQkRegion)
 //   - Streaming path for large G / large S up to S=17
 // ============================================================================
-template <bool Fla, int32_t StaticS>
+template <bool Fla, int32_t StaticS, typename StateT = float>
 __aicore__ inline void RunFusedQkGroup(
     __gm__ bfloat16_t* qkvGm,
     __gm__ bfloat16_t* zGm,
@@ -593,14 +676,14 @@ __aicore__ inline void RunFusedQkGroup(
     __gm__ bfloat16_t* convStateGm,
     __gm__ float* aLogGm,
     __gm__ float* dtBiasGm,
-    __gm__ float* ssmStateGm,
+    __gm__ StateT* ssmStateGm,
     __gm__ int32_t* readIdxGm,
     __gm__ int32_t* writeIdxGm,
     __gm__ int32_t* acceptedGm,
     __gm__ bfloat16_t* normWGm,
     __gm__ bfloat16_t* convOutGm,
     __gm__ bfloat16_t* convStateOutGm,
-    __gm__ float* ssmStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t runtimeS,
@@ -701,9 +784,8 @@ __aicore__ inline void RunFusedQkGroup(
       }
 
       // Immediately prefetch Head 0 H_init into hBuf0 while 1-shot coalesced Conv1d runs in hBuf1!
-      copy_gm_to_ubuf(reinterpret_cast<__ubuf__ float*>(kUbH0),
-                      ssmStateGm + rCp * ssmCpStride + static_cast<int64_t>(hv0) * kSsmElems,
-                      0, 1, 2048, 0, 0);
+      LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(kUbH0),
+                           ssmStateGm + rCp * ssmCpStride + static_cast<int64_t>(hv0) * kSsmElems);
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
       // Coalesced UB layout inside hBuf1 (64 KB) + accBuf (16 KB) + brcVec (4 KB):
@@ -870,9 +952,8 @@ __aicore__ inline void RunFusedQkGroup(
         }
 
         if (!firstHPrefetched) {
-          copy_gm_to_ubuf(reinterpret_cast<__ubuf__ float*>(kUbH0),
-                          ssmStateGm + rCp * ssmCpStride + static_cast<int64_t>(hv0) * kSsmElems,
-                          0, 1, 2048, 0, 0);
+          LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(kUbH0),
+                               ssmStateGm + rCp * ssmCpStride + static_cast<int64_t>(hv0) * kSsmElems);
           set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
           firstHPrefetched = true;
         }
@@ -1037,11 +1118,11 @@ __aicore__ inline void RunFusedQkGroup(
                       0, static_cast<uint16_t>(S), 8, zOutStrideBlk, 0);
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
 
-      __gm__ float* nextHInitGm = hasNext
+      __gm__ StateT* nextHInitGm = hasNext
           ? (ssmStateGm + vReadCp[k + 1] * ssmCpStride + static_cast<int64_t>(vHv[k + 1]) * kSsmElems)
           : nullptr;
 
-      initBuf = RunHeadRecurrent<Fla, StaticS>(
+      initBuf = RunHeadRecurrent<Fla, StaticS, StateT>(
           S, initBuf,
           (k > 0),
           hasNext,
@@ -1127,17 +1208,16 @@ __aicore__ inline void RunFusedQkGroup(
     const int64_t writeCpBase = static_cast<int64_t>(writeSlot) * S;
     if (hBufHasPendingMte3[curInitBuf]) {
       if (curInitBuf == 0) {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        if constexpr (IsSameType<StateT, float>::value) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
       } else {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        if constexpr (IsSameType<StateT, float>::value) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
       }
       hBufHasPendingMte3[curInitBuf] = false;
     }
-    copy_gm_to_ubuf(reinterpret_cast<__ubuf__ float*>(initBufAddr),
-                    ssmStateGm + readCp * ssmCpStride + static_cast<int64_t>(hv0) * kSsmElems,
-                    0, 1, 2048, 0, 0);
+    LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(initBufAddr),
+                         ssmStateGm + readCp * ssmCpStride + static_cast<int64_t>(hv0) * kSsmElems);
     if (curInitBuf == 0) {
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     } else {
@@ -1146,10 +1226,10 @@ __aicore__ inline void RunFusedQkGroup(
 
     if (hBufHasPendingMte3[convBuf]) {
       if (convBuf == 0) {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        if constexpr (IsSameType<StateT, float>::value) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
       } else {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        if constexpr (IsSameType<StateT, float>::value) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
       }
       hBufHasPendingMte3[convBuf] = false;
@@ -1305,11 +1385,11 @@ __aicore__ inline void RunFusedQkGroup(
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
       }
 
-      __gm__ float* nextHInitGm = hasNextHead
+      __gm__ StateT* nextHInitGm = hasNextHead
           ? (ssmStateGm + readCp * ssmCpStride + static_cast<int64_t>(hv + 1) * kSsmElems)
           : nullptr;
 
-      const int32_t nextInitBuf = RunHeadRecurrent<Fla, StaticS>(
+      const int32_t nextInitBuf = RunHeadRecurrent<Fla, StaticS, StateT>(
           S, headInitBuf,
           (lv > 0),
           hasNextHead,
@@ -1363,7 +1443,7 @@ __aicore__ inline void RunFusedQkGroup(
 //   - Ping-pong Phase 1 Conv (zero inter-chunk MTE3->MTE2 wait!)
 //   - Static S=4 ping-pong Q/K/V/Z prefetching overlapping RunHeadRecurrent (zero Q/K/V/Z stall!)
 // ============================================================================
-template <bool Fla, int32_t StaticS>
+template <bool Fla, int32_t StaticS, typename StateT = float>
 __aicore__ inline void RunHeadBalanced(
     __gm__ bfloat16_t* qkvGm,
     __gm__ bfloat16_t* zGm,
@@ -1373,14 +1453,14 @@ __aicore__ inline void RunHeadBalanced(
     __gm__ bfloat16_t* convStateGm,
     __gm__ float* aLogGm,
     __gm__ float* dtBiasGm,
-    __gm__ float* ssmStateGm,
+    __gm__ StateT* ssmStateGm,
     __gm__ int32_t* readIdxGm,
     __gm__ int32_t* writeIdxGm,
     __gm__ int32_t* acceptedGm,
     __gm__ bfloat16_t* normWGm,
     __gm__ bfloat16_t* convOutGm,
     __gm__ bfloat16_t* convStateOutGm,
-    __gm__ float* ssmStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t runtimeS,
@@ -1689,9 +1769,8 @@ __aicore__ inline void RunHeadBalanced(
   }
 
   // Prefetch Head 0 H_init into hBuf0 immediately!
-  copy_gm_to_ubuf(reinterpret_cast<__ubuf__ float*>(kUbH0),
-                  ssmStateGm + vReadCp[0] * ssmCpStride + static_cast<int64_t>(vHv[0]) * kSsmElems,
-                  0, 1, 2048, 0, 0);
+  LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(kUbH0),
+                       ssmStateGm + vReadCp[0] * ssmCpStride + static_cast<int64_t>(vHv[0]) * kSsmElems);
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
   constexpr int32_t kGateBufCap = 256;
@@ -1792,11 +1871,11 @@ __aicore__ inline void RunHeadBalanced(
         }
       }
 
-      __gm__ float* nextHInitGm = hasNext
+      __gm__ StateT* nextHInitGm = hasNext
           ? (ssmStateGm + vReadCp[k + 1] * ssmCpStride + static_cast<int64_t>(vHv[k + 1]) * kSsmElems)
           : nullptr;
 
-      initBuf = RunHeadRecurrent<Fla, 4>(
+      initBuf = RunHeadRecurrent<Fla, 4, StateT>(
           4, initBuf,
           (k > 0),
           hasNext,
@@ -1907,11 +1986,11 @@ __aicore__ inline void RunHeadBalanced(
       cachedQkGrp = qkGrp;
     }
 
-    __gm__ float* nextHInitGm = hasNext
+    __gm__ StateT* nextHInitGm = hasNext
         ? (ssmStateGm + vReadCp[k + 1] * ssmCpStride + static_cast<int64_t>(vHv[k + 1]) * kSsmElems)
         : nullptr;
 
-    initBuf = RunHeadRecurrent<Fla, StaticS>(
+    initBuf = RunHeadRecurrent<Fla, StaticS, StateT>(
         S, initBuf,
         (k > 0),
         hasNext,

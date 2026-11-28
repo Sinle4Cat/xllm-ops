@@ -226,7 +226,18 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                       context->GetRawTilingData()->GetCapacity());
   context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-  context->SetTilingKey(tiling_key);
+  const ge::DataType ssm_dtype = context->GetInputDesc(kSsmState)->GetDataType();
+  uint64_t state_key_offset = 0;
+  if (ssm_dtype == ge::DT_FLOAT) {
+    state_key_offset = 0;
+  } else if (ssm_dtype == ge::DT_FLOAT16) {
+    state_key_offset = 10000;
+  } else if (ssm_dtype == ge::DT_BF16) {
+    state_key_offset = 20000;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+  context->SetTilingKey(state_key_offset + tiling_key);
   context->SetBlockDim(block_dim);
 
   size_t* workspace_sizes = context->GetWorkspaceSizes(1);
