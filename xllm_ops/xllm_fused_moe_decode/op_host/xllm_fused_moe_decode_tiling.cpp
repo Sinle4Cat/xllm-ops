@@ -62,8 +62,8 @@ static ge::graphStatus XllmFusedMoeDecodeTilingFunc(gert::TilingContext* context
     }
 
     const auto& hs = hShape->GetStorageShape();
-    if (hs.GetDimNum() != 2 || hs.GetDim(0) < 1 || hs.GetDim(0) > 64 || hs.GetDim(1) != 2048) {
-        return RejectFusedMoe("hidden_states must be [T, 2048] with 1 <= T <= 64");
+    if (hs.GetDimNum() != 2 || hs.GetDim(0) < 1 || hs.GetDim(0) > 128 || hs.GetDim(1) != 2048) {
+        return RejectFusedMoe("hidden_states must be [T, 2048] with 1 <= T <= 128");
     }
     const int64_t tSigned = hs.GetDim(0);
     const uint32_t T = static_cast<uint32_t>(tSigned);

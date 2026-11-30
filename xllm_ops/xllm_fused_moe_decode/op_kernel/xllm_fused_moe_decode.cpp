@@ -14,8 +14,10 @@ constexpr uint32_t kW13NEp1       = 512U;
 constexpr uint32_t kInterEp2      = 512U;
 constexpr uint32_t kW13NEp2       = 1024U;
 constexpr uint32_t kTopK          = 8U;
-constexpr uint32_t kMaxT          = 64U;
-constexpr uint32_t kMaxM          = kMaxT * kTopK;   // 512
+constexpr uint32_t kMaxT          = 128U;
+constexpr uint32_t kMaxM          = kMaxT * kTopK;   // 1024
+constexpr uint32_t kMaxMTilesEp1  = 384U;            // >= kNumExpertsEp1 + kMaxM / 16 (320)
+constexpr uint32_t kMaxMTilesEp2  = 256U;            // >= kNumExpertsEp2 + kMaxM / 16 (192)
 constexpr uint32_t kMPad          = 16U;
 constexpr uint32_t kKSub          = 128U;
 constexpr uint32_t kBSlotElems    = 65536U;          // 128 KB in BF16
@@ -211,7 +213,7 @@ private:
                         uint32_t rem = c - m0;
                         mtExpU_[nMT] = static_cast<uint16_t>(nAct);
                         mtM0_[nMT]   = static_cast<uint16_t>(m0);
-                        mtMc_[nMT]   = static_cast<uint16_t>(rem < kMPad ? rem : kMPad);
+                        mtMc_[nMT]   = static_cast<uint8_t>(rem < kMPad ? rem : kMPad);
                         ++nMT;
                     }
                     off += c;
@@ -223,7 +225,7 @@ private:
             for (uint32_t idx = 0; idx < M_; ++idx) {
                 uint16_t pos = writePos[eids[idx]];
                 writePos[eids[idx]] = static_cast<uint16_t>(pos + 1U);
-                sortedTok_[pos]    = static_cast<uint16_t>(idx >> 3);
+                sortedTok_[pos]    = static_cast<uint8_t>(idx >> 3);
                 origToSorted_[idx] = pos;
             }
             return;
@@ -278,7 +280,7 @@ private:
                     uint32_t rem = c - m0;
                     mtExpU_[nMT] = static_cast<uint16_t>(nAct);
                     mtM0_[nMT]   = static_cast<uint16_t>(m0);
-                    mtMc_[nMT]   = static_cast<uint16_t>(rem < kMPad ? rem : kMPad);
+                    mtMc_[nMT]   = static_cast<uint8_t>(rem < kMPad ? rem : kMPad);
                     ++nMT;
                 }
                 off += c;
@@ -751,7 +753,8 @@ private:
     bool hasShared_ = false, hasSharedGate_ = false;
     uint32_t nAct_ = 0U, nMTiles_ = 0U;
     uint16_t actExpId_[kNumExpertsEp1], actExpOff_[kNumExpertsEp1], actExpCnt_[kNumExpertsEp1];
-    uint16_t sortedTok_[kMaxM], origToSorted_[kMaxM], mtExpU_[kMaxM], mtM0_[kMaxM], mtMc_[kMaxM];
+    uint8_t  sortedTok_[kMaxM], mtMc_[kMaxMTilesEp1];
+    uint16_t origToSorted_[kMaxM], mtExpU_[kMaxMTilesEp1], mtM0_[kMaxMTilesEp1];
     TPipe pipe_;
     TBuf<TPosition::A1> aL1Buf_; TBuf<TPosition::B1> bL1Buf_;
     TBuf<TPosition::A2> aL0Buf_; TBuf<TPosition::B2> bL0Buf_; TBuf<TPosition::CO1> cL0Buf_;
@@ -944,7 +947,7 @@ private:
                     uint32_t rem = c - m0;
                     mtExpU_[nMT] = static_cast<uint16_t>(nAct);
                     mtM0_[nMT]   = static_cast<uint16_t>(m0);
-                    mtMc_[nMT]   = static_cast<uint16_t>(rem < kMPad ? rem : kMPad);
+                    mtMc_[nMT]   = static_cast<uint8_t>(rem < kMPad ? rem : kMPad);
                     ++nMT;
                 }
                 off += c;
@@ -962,7 +965,7 @@ private:
             } else {
                 uint16_t pos = writePos[le];
                 writePos[le] = static_cast<uint16_t>(pos + 1U);
-                sortedTok_[pos]    = static_cast<uint16_t>(idx >> 3);
+                sortedTok_[pos]    = static_cast<uint8_t>(idx >> 3);
                 origToSorted_[idx] = pos;
             }
         }
@@ -1944,7 +1947,8 @@ private:
     bool hasShared_ = false, hasSharedGate_ = false;
     uint32_t nAct_ = 0U, actTotal_ = 0U, nMTiles_ = 0U;
     uint16_t actExpId_[kNumExpertsEp2], actExpOff_[kNumExpertsEp2], actExpCnt_[kNumExpertsEp2];
-    uint16_t sortedTok_[kMaxM], origToSorted_[kMaxM], mtExpU_[kMaxM], mtM0_[kMaxM], mtMc_[kMaxM];
+    uint8_t  sortedTok_[kMaxM], mtMc_[kMaxMTilesEp2];
+    uint16_t origToSorted_[kMaxM], mtExpU_[kMaxMTilesEp2], mtM0_[kMaxMTilesEp2];
     TPipe pipe_;
     TBuf<TPosition::A1> aL1Buf_; TBuf<TPosition::B1> bL1Buf_;
     TBuf<TPosition::A2> aL0Buf_; TBuf<TPosition::B2> bL0Buf_; TBuf<TPosition::CO1> cL0Buf_;
