@@ -3243,6 +3243,8 @@ __aicore__ inline void RunSplitIndicesLowPrec(
       StoreCoalescedOut(outGm, defOutBf16, defOutB, defOutHv, defCount, vWidth);
       set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
       wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);
       defCount = 0;
     }
   }

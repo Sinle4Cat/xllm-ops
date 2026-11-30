@@ -28,9 +28,9 @@ public:
         this->Input("ssm_state_read_indices").ParamType(REQUIRED).DataType(int32).Format(nd).AutoContiguous();
         this->Input("ssm_state_write_indices").ParamType(REQUIRED).DataType(int32).Format(nd).AutoContiguous();
         this->Input("ssm_cache").ParamType(REQUIRED).DataType(state).Format(nd).AutoContiguous();
-        this->Input("mask_lower").ParamType(REQUIRED).DataType(fp32).Format(nd);
-        this->Input("mask_full").ParamType(REQUIRED).DataType(fp32).Format(nd);
-        this->Input("minus_identity").ParamType(REQUIRED).DataType(bf16).Format(nd);
+        this->Input("mask_lower").ParamType(REQUIRED).DataType(fp32).Format(nd).AutoContiguous();
+        this->Input("mask_full").ParamType(REQUIRED).DataType(fp32).Format(nd).AutoContiguous();
+        this->Input("minus_identity").ParamType(REQUIRED).DataType(bf16).Format(nd).AutoContiguous();
         this->Input("cu_seqlens").ParamType(REQUIRED).DataType(int32).Format(nd).AutoContiguous();
         this->Input("norm_weight").ParamType(REQUIRED).DataType(bf16).Format(nd).AutoContiguous();
 

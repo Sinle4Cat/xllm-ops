@@ -2221,26 +2221,38 @@ mega_gdn_decode(
     const at::Tensor& write_state_indices,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
-  at::Tensor conv_out = at::empty_like(qkv);
-  at::Tensor out = at::empty_like(z);
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
+  const bool conv_state_noncontig = !conv_state.is_contiguous();
+  const bool ssm_state_noncontig = !ssm_state.is_contiguous();
+  at::Tensor conv_state_work =
+      conv_state_noncontig ? conv_state.contiguous() : conv_state;
+  at::Tensor ssm_state_work =
+      ssm_state_noncontig ? ssm_state.contiguous() : ssm_state;
   EXEC_NPU_CMD(aclnnMegaGdnDecode,
                qkv,
                z,
                b,
                a,
                conv_weight,
-               conv_state,
+               conv_state_work,
                a_log,
                dt_bias,
-               ssm_state,
+               ssm_state_work,
                read_state_indices,
                write_state_indices,
                norm_weight,
                fla_ssm_state_layout,
                conv_out,
-               conv_state,
-               ssm_state,
+               conv_state_work,
+               ssm_state_work,
                out);
+  if (conv_state_noncontig) {
+    conv_state.copy_(conv_state_work);
+  }
+  if (ssm_state_noncontig) {
+    ssm_state.copy_(ssm_state_work);
+  }
   return std::tuple<at::Tensor, at::Tensor&, at::Tensor&, at::Tensor>(
       conv_out, conv_state, ssm_state, out);
 }
@@ -2334,21 +2346,27 @@ at::Tensor mega_gdn_prefill_op(
   TORCH_CHECK(num_matrices > 0, "num_matrices must be positive");
   int64_t ffts_addr_arg = static_cast<int64_t>(ffts_addr);
 
-  at::Tensor out = at::empty_like(z);
+  at::Tensor out = at::empty(z.sizes(), z.options());
+  const bool conv_state_noncontig = !conv_state.is_contiguous();
+  const bool ssm_cache_noncontig = !ssm_cache.is_contiguous();
+  at::Tensor conv_state_work =
+      conv_state_noncontig ? conv_state.contiguous() : conv_state;
+  at::Tensor ssm_cache_work =
+      ssm_cache_noncontig ? ssm_cache.contiguous() : ssm_cache;
   EXEC_NPU_CMD(aclnnMegaGdnPrefillOp,
                mixed_qkv,
                b,
                a,
                z,
                conv_weight,
-               conv_state,
+               conv_state_work,
                a_log,
                dt_bias,
                conv_state_read_indices,
                conv_state_write_indices,
                ssm_state_read_indices,
                ssm_state_write_indices,
-               ssm_cache,
+               ssm_cache_work,
                mask_lower,
                mask_full,
                minus_identity,
@@ -2357,8 +2375,14 @@ at::Tensor mega_gdn_prefill_op(
                ffts_addr_arg,
                num_matrices,
                out,
-               conv_state,
-               ssm_cache);
+               conv_state_work,
+               ssm_cache_work);
+  if (conv_state_noncontig) {
+    conv_state.copy_(conv_state_work);
+  }
+  if (ssm_cache_noncontig) {
+    ssm_cache.copy_(ssm_cache_work);
+  }
   return out;
 }
 
