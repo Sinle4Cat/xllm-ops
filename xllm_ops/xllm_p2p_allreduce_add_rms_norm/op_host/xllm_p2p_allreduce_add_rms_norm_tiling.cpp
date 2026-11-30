@@ -91,7 +91,7 @@ static ge::graphStatus XllmP2pAllreduceAddRmsNormTilingFunc(gert::TilingContext*
     }
     const int64_t tSigned = xElems / xllm_p2p_ar_rms::kHiddenSize;
     if (tSigned < 1 || tSigned > static_cast<int64_t>(xllm_p2p_ar_rms::kMaxTokens)) {
-        return RejectArRms("numTokens T out of supported range [1, 64]");
+        return RejectArRms("numTokens T out of supported range [1, 128]");
     }
     const uint32_t T = static_cast<uint32_t>(tSigned);
 
@@ -120,8 +120,8 @@ static ge::graphStatus XllmP2pAllreduceAddRmsNormTilingFunc(gert::TilingContext*
     uint32_t maxAiv = plat.GetCoreNumAiv();
     if (maxAiv == 0U) maxAiv = 40U;
     if (maxAiv > xllm_p2p_ar_rms::kMaxCores) maxAiv = xllm_p2p_ar_rms::kMaxCores;
-    if (T > maxAiv * xllm_p2p_ar_rms::kMaxRowsPerCore) {
-        return RejectArRms("T exceeds maxAiv * kMaxRowsPerCore UB capacity");
+    if (T > maxAiv * xllm_p2p_ar_rms::kMaxRowsPerCore * xllm_p2p_ar_rms::kMaxChunksPerCore) {
+        return RejectArRms("T exceeds maxAiv * kMaxRowsPerCore * kMaxChunksPerCore capacity");
     }
     const uint32_t numCores = (T < maxAiv) ? T : maxAiv;
 

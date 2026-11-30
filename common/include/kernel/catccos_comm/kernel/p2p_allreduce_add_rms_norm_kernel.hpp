@@ -100,10 +100,14 @@ public:
         const uint32_t rem    = T % params.numCores;
         const uint32_t rStart = cid * base + (cid < rem ? cid : rem);
         const uint32_t rCnt   = base + (cid < rem ? 1U : 0U);
-        if (rCnt == 0U || rCnt > kMaxRowsPerCore) {
+        constexpr uint32_t kMaxChunks = 2U;
+        if (rCnt == 0U || rCnt > kMaxRowsPerCore * kMaxChunks) {
             return;
         }
-        const uint32_t el = rCnt * kH;
+        const uint32_t rCnt0 = (rCnt <= kMaxRowsPerCore) ? rCnt : kMaxRowsPerCore;
+        const uint32_t el0   = rCnt0 * kH;
+        const uint32_t rCnt1 = (rCnt > kMaxRowsPerCore) ? (rCnt - kMaxRowsPerCore) : 0U;
+        const uint32_t el1   = rCnt1 * kH;
 
         // UB allocation (109.2 KB << 192 KB; includes bResF + bAccF for rank-symmetric FP32 sum)
         AscendC::TPipe pipe;
@@ -149,8 +153,8 @@ public:
         const uint64_t rowBase = static_cast<uint64_t>(rStart) * kH;
         const uint64_t genOff  = static_cast<uint64_t>(cid) * TileSignal::kFlagStrideI64;
 
-        // Step 1: Launch MTE2 loads for x + local_gen IMMEDIATELY before scalar comm.Init()!
-        AscendC::DataCopy(uXLocBf, xGm[rowBase], el);
+        // Step 1: Launch MTE2 loads for chunk 0 x + local_gen IMMEDIATELY before scalar comm.Init()!
+        AscendC::DataCopy(uXLocBf, xGm[rowBase], el0);
         AscendC::DataCopy(uFlag, genGm[genOff], TileSignal::kFlagUnitI64);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
@@ -189,42 +193,17 @@ public:
         locDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(localBase));
         locFlagsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(localBase + flagRegionByteOff));
 
-        if constexpr (CommAdapter::kFixedTwoRank) {
-            // Compile-time 2-rank specialization: exact v14 schedule + symmetric FP32 sum
-            GM_ADDR peerBase = comm.GetFastPeer0Mem();
-            AscendC::GlobalTensor<bfloat16_t> peerDataGm;
-            AscendC::GlobalTensor<int64_t> peerFlagsGm;
-            peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
-            peerFlagsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(peerBase + kDataBytesPerPeer));
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
-            tilePut_(peerDataGm, slotDataOff, uXLocBf, el);
-            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
-            AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
-            AscendC::PipeBarrier<PIPE_MTE3>();
-            tileSignal_.Publish(peerFlagsGm, slotFlagOff, uFlag);
-
-            blockNorm_.PrepareLocalOverlap(
-                resGm, gamGm, rowBase, el, uXLocBf, uResBf, uGamBf, uXLocF, uResF, uGamF);
-
-            if (!tileSignal_.WaitUntilGe(locFlagsGm, slotFlagOff, uPoll, gen, kMaxSpins)) {
-                tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
-                return;
-            }
-            blockNorm_.AccumulatePeer(locDataGm, slotDataOff, el, uPeerBf, uXLocF, uTmpF);
-            blockNorm_.AddTensorFp32(uXLocF, uResF, el);
-            blockNorm_.StoreResidualAndRmsNorm(
-                resOutGm, yOutGm, rowBase, rCnt, el, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
-        } else {
-            // Native CATCCOS + ACLSHMEM path (TP2 fast path + TP4/TP8 rank-ordered fan-out)
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
-            if (peerCount == 1U) {
+        if (rCnt1 == 0U) {
+            // Single-slot zero-overhead fast path: covers T<=96 on 48-AIV (910_93) & T<=80 on 40-AIV (910B)
+            const uint32_t el = el0;
+            if constexpr (CommAdapter::kFixedTwoRank) {
                 GM_ADDR peerBase = comm.GetFastPeer0Mem();
                 AscendC::GlobalTensor<bfloat16_t> peerDataGm;
                 AscendC::GlobalTensor<int64_t> peerFlagsGm;
                 peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
                 peerFlagsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(peerBase + kDataBytesPerPeer));
 
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
                 tilePut_(peerDataGm, slotDataOff, uXLocBf, el);
                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
                 AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
@@ -241,77 +220,284 @@ public:
                 blockNorm_.AccumulatePeer(locDataGm, slotDataOff, el, uPeerBf, uXLocF, uTmpF);
                 blockNorm_.AddTensorFp32(uXLocF, uResF, el);
                 blockNorm_.StoreResidualAndRmsNorm(
-                    resOutGm, yOutGm, rowBase, rCnt, el, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
+                    resOutGm, yOutGm, rowBase, rCnt0, el, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
             } else {
-                for (uint32_t p = 0U; p < peerCount; ++p) {
-                    GM_ADDR peerBase = comm.GetPeerMemBySlot(p);
-                    const uint64_t dstSlot = static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+                if (peerCount == 1U) {
+                    GM_ADDR peerBase = comm.GetFastPeer0Mem();
                     AscendC::GlobalTensor<bfloat16_t> peerDataGm;
-                    peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
-                    tilePut_(peerDataGm, dstSlot * kDataElemsPerPeer + slotDataOff, uXLocBf, el);
-                }
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
-                AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
-                AscendC::PipeBarrier<PIPE_MTE3>();
-                for (uint32_t p = 0U; p < peerCount; ++p) {
-                    GM_ADDR peerBase = comm.GetPeerMemBySlot(p);
-                    const uint64_t dstSlot = static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
                     AscendC::GlobalTensor<int64_t> peerFlagsGm;
-                    peerFlagsGm.SetGlobalBuffer(
-                        reinterpret_cast<__gm__ int64_t*>(peerBase + flagRegionByteOff));
-                    tileSignal_.Publish(peerFlagsGm, dstSlot * kFlagI64PerPeer + slotFlagOff, uFlag);
+                    peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
+                    peerFlagsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(peerBase + kDataBytesPerPeer));
+
+                    tilePut_(peerDataGm, slotDataOff, uXLocBf, el);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+                    AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
+                    AscendC::PipeBarrier<PIPE_MTE3>();
+                    tileSignal_.Publish(peerFlagsGm, slotFlagOff, uFlag);
+
+                    blockNorm_.PrepareLocalOverlap(
+                        resGm, gamGm, rowBase, el, uXLocBf, uResBf, uGamBf, uXLocF, uResF, uGamF);
+
+                    if (!tileSignal_.WaitUntilGe(locFlagsGm, slotFlagOff, uPoll, gen, kMaxSpins)) {
+                        tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
+                        return;
+                    }
+                    blockNorm_.AccumulatePeer(locDataGm, slotDataOff, el, uPeerBf, uXLocF, uTmpF);
+                    blockNorm_.AddTensorFp32(uXLocF, uResF, el);
+                    blockNorm_.StoreResidualAndRmsNorm(
+                        resOutGm, yOutGm, rowBase, rCnt0, el, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
+                } else {
+                    for (uint32_t p = 0U; p < peerCount; ++p) {
+                        GM_ADDR peerBase = comm.GetPeerMemBySlot(p);
+                        const uint64_t dstSlot = static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                        AscendC::GlobalTensor<bfloat16_t> peerDataGm;
+                        peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
+                        tilePut_(peerDataGm, dstSlot * kDataElemsPerPeer + slotDataOff, uXLocBf, el);
+                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+                    AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
+                    AscendC::PipeBarrier<PIPE_MTE3>();
+                    for (uint32_t p = 0U; p < peerCount; ++p) {
+                        GM_ADDR peerBase = comm.GetPeerMemBySlot(p);
+                        const uint64_t dstSlot = static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                        AscendC::GlobalTensor<int64_t> peerFlagsGm;
+                        peerFlagsGm.SetGlobalBuffer(
+                            reinterpret_cast<__gm__ int64_t*>(peerBase + flagRegionByteOff));
+                        tileSignal_.Publish(peerFlagsGm, dstSlot * kFlagI64PerPeer + slotFlagOff, uFlag);
+                    }
+
+                    blockNorm_.PrepareLocalOverlap(
+                        resGm, gamGm, rowBase, el, uXLocBf, uResBf, uGamBf, uXLocF, uResF, uGamF);
+
+                    const uint32_t myRank = comm.GetRankIdx();
+                    if (myRank == 0U) {
+                        for (uint32_t p = 0U; p < peerCount; ++p) {
+                            const uint64_t p64 = static_cast<uint64_t>(p);
+                            if (!tileSignal_.WaitUntilGe(
+                                    locFlagsGm, p64 * kFlagI64PerPeer + slotFlagOff, uPoll, gen, kMaxSpins)) {
+                                tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
+                                return;
+                            }
+                            blockNorm_.AccumulatePeer(
+                                locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uXLocF, uTmpF);
+                        }
+                        blockNorm_.AddTensorFp32(uXLocF, uResF, el);
+                        blockNorm_.StoreResidualAndRmsNorm(
+                            resOutGm, yOutGm, rowBase, rCnt0, el, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
+                    } else {
+                        for (uint32_t p = 0U; p < myRank; ++p) {
+                            const uint64_t p64 = static_cast<uint64_t>(p);
+                            if (!tileSignal_.WaitUntilGe(
+                                    locFlagsGm, p64 * kFlagI64PerPeer + slotFlagOff, uPoll, gen, kMaxSpins)) {
+                                tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
+                                return;
+                            }
+                            if (p == 0U) {
+                                blockNorm_.LoadPeerToAcc(
+                                    locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uAccF);
+                            } else {
+                                blockNorm_.AccumulatePeer(
+                                    locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uAccF, uTmpF);
+                            }
+                        }
+                        blockNorm_.AddTensorFp32(uAccF, uXLocF, el);
+                        for (uint32_t p = myRank; p < peerCount; ++p) {
+                            const uint64_t p64 = static_cast<uint64_t>(p);
+                            if (!tileSignal_.WaitUntilGe(
+                                    locFlagsGm, p64 * kFlagI64PerPeer + slotFlagOff, uPoll, gen, kMaxSpins)) {
+                                tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
+                                return;
+                            }
+                            blockNorm_.AccumulatePeer(
+                                locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uAccF, uTmpF);
+                        }
+                        blockNorm_.AddTensorFp32(uAccF, uResF, el);
+                        blockNorm_.StoreResidualAndRmsNorm(
+                            resOutGm, yOutGm, rowBase, rCnt0, el, params.eps, uAccF, uTmpF, uGamF, uWorkF, uOutBf);
+                    }
                 }
+            }
+            return;
+        }
 
-                blockNorm_.PrepareLocalOverlap(
-                    resGm, gamGm, rowBase, el, uXLocBf, uResBf, uGamBf, uXLocF, uResF, uGamF);
+        // Pipelined 2-chunk single-RTT path (rCnt in {3, 4}, covers T<=128 with unchanged 4 MiB IPC ring & 109 KB UB):
+        // Push chunk 0 -> slot0 (gen0) and chunk 1 -> slot1 (gen1) back-to-back over HCCS before waiting!
+        const uint64_t rowBase1     = rowBase + static_cast<uint64_t>(el0);
+        const int64_t  gen1         = TileSignal::NextGen(gen);
+        const uint64_t slot1        = static_cast<uint64_t>(gen1) & static_cast<uint64_t>(kNumSlots - 1U);
+        const uint64_t slotDataOff1 = (slot1 * kMaxCores + cid) * kCoreSlotElems;
+        const uint64_t slotFlagOff1 = (slot1 * kMaxCores + cid) * TileSignal::kFlagStrideI64;
 
-                // Strictly ascending rank-ordered FP32 reduction: (((x_0 + x_1) + ... + x_{N-1}) + residual)
-                // guarantees bit-identical residual_out and y_out across all TP4/TP8 ranks.
-                const uint32_t myRank = comm.GetRankIdx();
+        // Prefetch chunk 1 local x into uPeerBf while chunk 0 pushes over HCCS
+        AscendC::DataCopy(uPeerBf, xGm[rowBase1], el1);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(1);
+
+        if constexpr (CommAdapter::kFixedTwoRank) {
+            GM_ADDR peerBase = comm.GetFastPeer0Mem();
+            AscendC::GlobalTensor<bfloat16_t> peerDataGm;
+            AscendC::GlobalTensor<int64_t> peerFlagsGm;
+            peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
+            peerFlagsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(peerBase + kDataBytesPerPeer));
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+            tilePut_(peerDataGm, slotDataOff, uXLocBf, el0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+            AscendC::PipeBarrier<PIPE_MTE3>();
+            tileSignal_.Publish(peerFlagsGm, slotFlagOff, uFlag);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+
+            uFlag.SetValue(0, gen1);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(1);
+            tilePut_(peerDataGm, slotDataOff1, uPeerBf, el1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(1);
+            AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
+            AscendC::PipeBarrier<PIPE_MTE3>();
+            tileSignal_.Publish(peerFlagsGm, slotFlagOff1, uFlag);
+
+            // Chunk 0 overlapped local prep + wait + reduce + RMSNorm
+            blockNorm_.PrepareLocalOverlap(
+                resGm, gamGm, rowBase, el0, uXLocBf, uResBf, uGamBf, uXLocF, uResF, uGamF);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+            if (!tileSignal_.WaitUntilGe(locFlagsGm, slotFlagOff, uPoll, gen, kMaxSpins)) {
+                tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
+                return;
+            }
+            blockNorm_.AccumulatePeer(locDataGm, slotDataOff, el0, uPeerBf, uXLocF, uTmpF);
+            blockNorm_.AddTensorFp32(uXLocF, uResF, el0);
+            blockNorm_.StoreResidualAndRmsNorm(
+                resOutGm, yOutGm, rowBase, rCnt0, el0, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
+
+            // Chunk 1 local load (uGamF still holds gamma + 1.0f!) + wait (already arrived!) + reduce + RMSNorm
+            AscendC::DataCopy(uXLocBf, xGm[rowBase1], el1);
+            AscendC::DataCopy(uResBf, resGm[rowBase1], el1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+            AscendC::Cast(uXLocF, uXLocBf, AscendC::RoundMode::CAST_NONE, el1);
+            AscendC::Cast(uResF, uResBf, AscendC::RoundMode::CAST_NONE, el1);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            if (!tileSignal_.WaitUntilGe(locFlagsGm, slotFlagOff1, uPoll, gen1, kMaxSpins)) {
+                tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
+                return;
+            }
+            blockNorm_.AccumulatePeer(locDataGm, slotDataOff1, el1, uPeerBf, uXLocF, uTmpF);
+            blockNorm_.AddTensorFp32(uXLocF, uResF, el1);
+            blockNorm_.StoreResidualAndRmsNorm(
+                resOutGm, yOutGm, rowBase1, rCnt1, el1, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
+        } else {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+            for (uint32_t p = 0U; p < peerCount; ++p) {
+                GM_ADDR peerBase = (peerCount == 1U) ? comm.GetFastPeer0Mem() : comm.GetPeerMemBySlot(p);
+                const uint64_t dstSlot = (peerCount == 1U) ? 0ULL : static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                AscendC::GlobalTensor<bfloat16_t> peerDataGm;
+                peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
+                tilePut_(peerDataGm, dstSlot * kDataElemsPerPeer + slotDataOff, uXLocBf, el0);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+            AscendC::PipeBarrier<PIPE_MTE3>();
+            for (uint32_t p = 0U; p < peerCount; ++p) {
+                GM_ADDR peerBase = (peerCount == 1U) ? comm.GetFastPeer0Mem() : comm.GetPeerMemBySlot(p);
+                const uint64_t dstSlot = (peerCount == 1U) ? 0ULL : static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                AscendC::GlobalTensor<int64_t> peerFlagsGm;
+                peerFlagsGm.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int64_t*>(peerBase + flagRegionByteOff));
+                tileSignal_.Publish(peerFlagsGm, dstSlot * kFlagI64PerPeer + slotFlagOff, uFlag);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+
+            uFlag.SetValue(0, gen1);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(1);
+            for (uint32_t p = 0U; p < peerCount; ++p) {
+                GM_ADDR peerBase = (peerCount == 1U) ? comm.GetFastPeer0Mem() : comm.GetPeerMemBySlot(p);
+                const uint64_t dstSlot = (peerCount == 1U) ? 0ULL : static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                AscendC::GlobalTensor<bfloat16_t> peerDataGm;
+                peerDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerBase));
+                tilePut_(peerDataGm, dstSlot * kDataElemsPerPeer + slotDataOff1, uPeerBf, el1);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(1);
+            AscendC::DataCopy(genGm[genOff], uFlag, TileSignal::kFlagUnitI64);
+            AscendC::PipeBarrier<PIPE_MTE3>();
+            for (uint32_t p = 0U; p < peerCount; ++p) {
+                GM_ADDR peerBase = (peerCount == 1U) ? comm.GetFastPeer0Mem() : comm.GetPeerMemBySlot(p);
+                const uint64_t dstSlot = (peerCount == 1U) ? 0ULL : static_cast<uint64_t>(comm.GetRecvSlotOnPeer(p));
+                AscendC::GlobalTensor<int64_t> peerFlagsGm;
+                peerFlagsGm.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int64_t*>(peerBase + flagRegionByteOff));
+                tileSignal_.Publish(peerFlagsGm, dstSlot * kFlagI64PerPeer + slotFlagOff1, uFlag);
+            }
+
+            blockNorm_.PrepareLocalOverlap(
+                resGm, gamGm, rowBase, el0, uXLocBf, uResBf, uGamBf, uXLocF, uResF, uGamF);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+
+            const uint32_t myRank = (peerCount == 1U) ? 0U : comm.GetRankIdx();
+            for (uint32_t ch = 0U; ch < 2U; ++ch) {
+                const uint64_t cRowBase  = (ch == 0U) ? rowBase : rowBase1;
+                const uint32_t cRCnt     = (ch == 0U) ? rCnt0 : rCnt1;
+                const uint32_t cEl       = (ch == 0U) ? el0 : el1;
+                const uint64_t cDataOff  = (ch == 0U) ? slotDataOff : slotDataOff1;
+                const uint64_t cFlagOff  = (ch == 0U) ? slotFlagOff : slotFlagOff1;
+                const int64_t  cGen      = (ch == 0U) ? gen : gen1;
+                if (ch == 1U) {
+                    AscendC::DataCopy(uXLocBf, xGm[cRowBase], cEl);
+                    AscendC::DataCopy(uResBf, resGm[cRowBase], cEl);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+                    AscendC::Cast(uXLocF, uXLocBf, AscendC::RoundMode::CAST_NONE, cEl);
+                    AscendC::Cast(uResF, uResBf, AscendC::RoundMode::CAST_NONE, cEl);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
                 if (myRank == 0U) {
                     for (uint32_t p = 0U; p < peerCount; ++p) {
                         const uint64_t p64 = static_cast<uint64_t>(p);
                         if (!tileSignal_.WaitUntilGe(
-                                locFlagsGm, p64 * kFlagI64PerPeer + slotFlagOff, uPoll, gen, kMaxSpins)) {
+                                locFlagsGm, p64 * kFlagI64PerPeer + cFlagOff, uPoll, cGen, kMaxSpins)) {
                             tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
                             return;
                         }
                         blockNorm_.AccumulatePeer(
-                            locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uXLocF, uTmpF);
+                            locDataGm, p64 * kDataElemsPerPeer + cDataOff, cEl, uPeerBf, uXLocF, uTmpF);
                     }
-                    blockNorm_.AddTensorFp32(uXLocF, uResF, el);
+                    blockNorm_.AddTensorFp32(uXLocF, uResF, cEl);
                     blockNorm_.StoreResidualAndRmsNorm(
-                        resOutGm, yOutGm, rowBase, rCnt, el, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
+                        resOutGm, yOutGm, cRowBase, cRCnt, cEl, params.eps, uXLocF, uTmpF, uGamF, uWorkF, uOutBf);
                 } else {
                     for (uint32_t p = 0U; p < myRank; ++p) {
                         const uint64_t p64 = static_cast<uint64_t>(p);
                         if (!tileSignal_.WaitUntilGe(
-                                locFlagsGm, p64 * kFlagI64PerPeer + slotFlagOff, uPoll, gen, kMaxSpins)) {
+                                locFlagsGm, p64 * kFlagI64PerPeer + cFlagOff, uPoll, cGen, kMaxSpins)) {
                             tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
                             return;
                         }
                         if (p == 0U) {
                             blockNorm_.LoadPeerToAcc(
-                                locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uAccF);
+                                locDataGm, p64 * kDataElemsPerPeer + cDataOff, cEl, uPeerBf, uAccF);
                         } else {
                             blockNorm_.AccumulatePeer(
-                                locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uAccF, uTmpF);
+                                locDataGm, p64 * kDataElemsPerPeer + cDataOff, cEl, uPeerBf, uAccF, uTmpF);
                         }
                     }
-                    blockNorm_.AddTensorFp32(uAccF, uXLocF, el);
+                    blockNorm_.AddTensorFp32(uAccF, uXLocF, cEl);
                     for (uint32_t p = myRank; p < peerCount; ++p) {
                         const uint64_t p64 = static_cast<uint64_t>(p);
                         if (!tileSignal_.WaitUntilGe(
-                                locFlagsGm, p64 * kFlagI64PerPeer + slotFlagOff, uPoll, gen, kMaxSpins)) {
+                                locFlagsGm, p64 * kFlagI64PerPeer + cFlagOff, uPoll, cGen, kMaxSpins)) {
                             tileSignal_.RecordError(genGm, genOff, uFlag, kErrWaitTimeout);
                             return;
                         }
                         blockNorm_.AccumulatePeer(
-                            locDataGm, p64 * kDataElemsPerPeer + slotDataOff, el, uPeerBf, uAccF, uTmpF);
+                            locDataGm, p64 * kDataElemsPerPeer + cDataOff, cEl, uPeerBf, uAccF, uTmpF);
                     }
-                    blockNorm_.AddTensorFp32(uAccF, uResF, el);
+                    blockNorm_.AddTensorFp32(uAccF, uResF, cEl);
                     blockNorm_.StoreResidualAndRmsNorm(
-                        resOutGm, yOutGm, rowBase, rCnt, el, params.eps, uAccF, uTmpF, uGamF, uWorkF, uOutBf);
+                        resOutGm, yOutGm, cRowBase, cRCnt, cEl, params.eps, uAccF, uTmpF, uGamF, uWorkF, uOutBf);
                 }
             }
         }
