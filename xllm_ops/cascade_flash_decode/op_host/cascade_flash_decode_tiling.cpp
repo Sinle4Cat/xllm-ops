@@ -67,9 +67,9 @@ static ge::graphStatus CascadeFlashDecodeTilingFunc(gert::TilingContext* context
     const auto& slStor = slShape->GetStorageShape();
 
     if (qStor.GetDimNum() != 3U ||
-        qStor.GetDim(0) < 1 || qStor.GetDim(0) > 64 ||
+        qStor.GetDim(0) < 1 || qStor.GetDim(0) > 128 ||
         qStor.GetDim(1) != 8 || qStor.GetDim(2) != 256) {
-        std::fprintf(stderr, "[CascadeFlashDecode] invalid query shape: expected [1..64, 8, 256]\n");
+        std::fprintf(stderr, "[CascadeFlashDecode] invalid query shape: expected [1..128, 8, 256]\n");
         return ge::GRAPH_FAILED;
     }
     const uint32_t bAct = static_cast<uint32_t>(qStor.GetDim(0));
@@ -161,11 +161,14 @@ static ge::graphStatus CascadeFlashDecodeTilingFunc(gert::TilingContext* context
         s1QGroups = (numAic >= 2U) ? 2U : 1U;
         maxGroupQt = 2U;
     } else {
-        // B=33..64 (MTP3 C=16): 4 Q-groups x 6 KV-splits on Key2 <64,2,3,2>!
-        // 1x HBM prefix read (4-way L2 broadcast) + 4x smaller oPart + 4x fewer Stage 1 splits!
+        // B=33..128 (MTP3 C=12..32): dynamic 2D Split-Q (3..8 Q-groups) x Split-KV on Key2 <64,2,3,2>!
+        // Each Q-group holds up to 2 x 64 = 128 rows (16 queries) in L1/UB with zero extra SRAM.
+        // On 24-AIC: B=48->3x8, B=64->4x6, B=80->5x4, B=96->6x4, B=112->7x3, B=128->8x3!
         tilingKey = 2ULL; mode = 2U; s1BM = 64U;
-        s1QGroups = (numAic >= 4U) ? 4U : 1U;
         maxGroupQt = 2U;
+        const uint32_t reqTiles = (mAct + s1BM - 1U) / s1BM;
+        const uint32_t reqGroups = (reqTiles + maxGroupQt - 1U) / maxGroupQt;
+        s1QGroups = (numAic >= reqGroups) ? reqGroups : 1U;
     }
 
     uint32_t s1KvSplits = numAic / s1QGroups;
@@ -208,7 +211,7 @@ static ge::graphStatus CascadeFlashDecodeTilingFunc(gert::TilingContext* context
     uint64_t offWsO = off;
     off += AlignUp512(static_cast<uint64_t>(numAic) * 2ULL * s1BM * 256ULL * sizeof(float));
     uint64_t offWsMeta = off;
-    off += AlignUp512(static_cast<uint64_t>(numAic) * 256ULL * sizeof(int32_t));
+    off += AlignUp512(static_cast<uint64_t>(numAic) * 512ULL * sizeof(int32_t));
 
     auto* tiling = context->GetTilingData<CascadeFlashDecodeTilingData>();
     if (tiling == nullptr) {

@@ -180,8 +180,10 @@ private:
     {
         const uint64_t elemOff = static_cast<uint64_t>(rowIdx) * td_.btStride + colOff;
         outShift = 0U;
+        const uint32_t rem8 = wantLen & 7U;
+        const uint8_t rightPad = (rem8 == 0U) ? 0U : static_cast<uint8_t>(8U - rem8);
         DataCopyExtParams copyParams{1U, static_cast<uint32_t>(wantLen * sizeof(int32_t)), 0U, 0U, 0U};
-        DataCopyPadExtParams<int32_t> padParams{false, 0U, 0U, 0};
+        DataCopyPadExtParams<int32_t> padParams{rightPad > 0U, 0U, rightPad, 0};
         DataCopyPad(dstUb[dstOff], btGm_[elemOff], copyParams, padParams);
     }
 
@@ -215,6 +217,45 @@ private:
         effTailSplits_ = bestS;
     }
 
+    __aicore__ inline void FoldMinMax384(
+        const LocalTensor<int32_t>& srcMin,
+        const LocalTensor<int32_t>& srcMax,
+        const LocalTensor<int32_t>& vRed0,
+        const LocalTensor<int32_t>& vRed1,
+        int32_t& outMin,
+        int32_t& outMax) const
+    {
+        Min(vRed0[0], srcMin[0], srcMin[192], 192);
+        Max(vRed1[0], srcMax[0], srcMax[192], 192);
+        PipeBarrier<PIPE_V>();
+        Min(vRed0[0], vRed0[0], vRed0[128], 64);
+        Max(vRed1[0], vRed1[0], vRed1[128], 64);
+        PipeBarrier<PIPE_V>();
+        Min(vRed0[0], vRed0[0], vRed0[64], 64);
+        Max(vRed1[0], vRed1[0], vRed1[64], 64);
+        PipeBarrier<PIPE_V>();
+        Min(vRed0[0], vRed0[0], vRed0[32], 32);
+        Max(vRed1[0], vRed1[0], vRed1[32], 32);
+        PipeBarrier<PIPE_V>();
+        Min(vRed0[0], vRed0[0], vRed0[16], 16);
+        Max(vRed1[0], vRed1[0], vRed1[16], 16);
+        PipeBarrier<PIPE_V>();
+        Min(vRed0[0], vRed0[0], vRed0[8], 8);
+        Max(vRed1[0], vRed1[0], vRed1[8], 8);
+        SetFlag<HardEvent::V_S>(0);
+        WaitFlag<HardEvent::V_S>(0);
+        int32_t mn = vRed0.GetValue(0);
+        int32_t mx = vRed1.GetValue(0);
+        for (uint32_t r = 1U; r < 8U; ++r) {
+            int32_t a = vRed0.GetValue(r);
+            int32_t b = vRed1.GetValue(r);
+            if (a < mn) mn = a;
+            if (b > mx) mx = b;
+        }
+        outMin = mn;
+        outMax = mx;
+    }
+
     __aicore__ inline void BuildMetaAiv()
     {
         LocalTensor<int32_t> ubInt = sBuf_.Get<int32_t>(); // >= 4096 int32 (16KB in Key1, 32KB in Key2)
@@ -238,6 +279,8 @@ private:
             }
             SetFlag<HardEvent::S_MTE2>(0);
             WaitFlag<HardEvent::S_MTE2>(0);
+            SetFlag<HardEvent::S_V>(0);
+            WaitFlag<HardEvent::S_V>(0);
         } else {
             for (uint32_t i = 0U; i < td_.bAct; ++i) {
                 int32_t sl = slGm_.GetValue(static_cast<uint64_t>(td_.slOff) + static_cast<uint64_t>(i) * td_.slStride);
@@ -247,11 +290,11 @@ private:
             }
         }
 
-        // 2. Unified UB-chunked active block validation (B03) + exact common prefix scan (B04)!
-        //    - Every active block ID is checked against [0, numKvBlocks) in UB; any invalid page clamps
-        //      that sequence's effective sls_[b] before the invalid page so foreign KV page 0 is NEVER read.
-        //    - Works for arbitrary prefix lengths (including >384 blocks) via 384-block UB chunks (zero scalar GM loops).
-        uint32_t rowEndBlks[64];
+        // 2. Vectorized (PIPE_V) UB-chunked active block validation (B03) + exact common prefix scan (B04)!
+        //    - Eliminates ~92K scalar UB GetValue() stalls/layer at B=128/32K while preserving 100% exact
+        //      B03 invalid-page clamping and B04 non-monotonic block_table common-prefix semantics.
+        //    - Reuses oAccBuf_ (>=32 KB, idle during BuildMetaAiv) for vector Min/Max/Diff scratch (9.2 KB).
+        uint32_t rowEndBlks[128];
         uint32_t maxEndBlk = 0U;
         for (uint32_t i = 0U; i < td_.bAct; ++i) {
             uint32_t eb = (sls_[i] > 0) ? ((static_cast<uint32_t>(sls_[i]) + BLK_SIZE - 1U) / BLK_SIZE) : 0U;
@@ -259,10 +302,20 @@ private:
             if (eb > maxEndBlk) maxEndBlk = eb;
         }
 
-        constexpr uint32_t kUbMaxPrefix = 384U;
-        constexpr uint32_t kRowSlot     = 400U;
-        constexpr uint32_t kChunkRows   = 7U;
+        constexpr uint32_t kUbMaxPrefix = 384U; // 6 * 64 int32s (256B-aligned)
+        constexpr uint32_t kRowSlot     = 384U; // DataCopyPad sets outShift=0 -> exact 384-int32 slot
+        constexpr uint32_t kChunkRows   = 7U;   // (1 + 7) * 384 = 3,072 <= 4,096 (Key1 sBuf_)
+        LocalTensor<int32_t> oInt  = oAccBuf_.Get<int32_t>();
+        LocalTensor<int32_t> vMin  = oInt[0];
+        LocalTensor<int32_t> vMax  = oInt[kRowSlot];
+        LocalTensor<int32_t> vDiff = oInt[2U * kRowSlot];
+        LocalTensor<int32_t> vDMin = oInt[3U * kRowSlot];
+        LocalTensor<int32_t> vDMax = oInt[4U * kRowSlot];
+        LocalTensor<int32_t> vRed0 = oInt[5U * kRowSlot];
+        LocalTensor<int32_t> vRed1 = oInt[6U * kRowSlot];
+
         uint32_t prefixLimit = maxEndBlk;
+        const bool canVecDiff = (td_.numKvBlocks <= 0x3FFFFFFFU);
 
         for (uint32_t blkBase = 0U; blkBase < maxEndBlk; blkBase += kUbMaxPrefix) {
             const uint32_t remAll = maxEndBlk - blkBase;
@@ -273,20 +326,31 @@ private:
             if (rowEndBlks[0] > blkBase) {
                 uint32_t r0Rem = rowEndBlks[0] - blkBase;
                 row0Len = (r0Rem < chunkCap) ? r0Rem : chunkCap;
+                Duplicate<int32_t>(ubInt[0], 0, kRowSlot);
+                SetFlag<HardEvent::V_MTE2>(0);
+                WaitFlag<HardEvent::V_MTE2>(0);
                 CopyBtSliceAligned(ubInt, 0U, 0U, blkBase, row0Len, sh0);
-                SetFlag<HardEvent::MTE2_S>(0);
-                WaitFlag<HardEvent::MTE2_S>(0);
-                for (uint32_t k = 0U; k < row0Len; ++k) {
-                    int32_t blkId = ubInt.GetValue(sh0 + k);
-                    if (blkId < 0 || static_cast<uint32_t>(blkId) >= td_.numKvBlocks) {
-                        uint32_t validBlks = blkBase + k;
-                        rowEndBlks[0] = validBlks;
-                        int32_t newSl = static_cast<int32_t>(validBlks * BLK_SIZE);
-                        if (sls_[0] > newSl) sls_[0] = newSl;
-                        row0Len = k;
-                        break;
+                SetFlag<HardEvent::MTE2_V>(0);
+                WaitFlag<HardEvent::MTE2_V>(0);
+                int32_t r0Min = 0;
+                int32_t r0Max = 0;
+                FoldMinMax384(ubInt[0], ubInt[0], vRed0, vRed1, r0Min, r0Max);
+                if (r0Min < 0 || static_cast<uint32_t>(r0Max) >= td_.numKvBlocks) {
+                    PipeBarrier<PIPE_ALL>();
+                    for (uint32_t k = 0U; k < row0Len; ++k) {
+                        int32_t blkId = ubInt.GetValue(sh0 + k);
+                        if (blkId < 0 || static_cast<uint32_t>(blkId) >= td_.numKvBlocks) {
+                            uint32_t validBlks = blkBase + k;
+                            rowEndBlks[0] = validBlks;
+                            int32_t newSl = static_cast<int32_t>(validBlks * BLK_SIZE);
+                            if (sls_[0] > newSl) sls_[0] = newSl;
+                            row0Len = k;
+                            break;
+                        }
                     }
                 }
+                SetFlag<HardEvent::S_V>(0);
+                WaitFlag<HardEvent::S_V>(0);
             }
             const uint32_t row0Full = (sls_[0] > 0) ? (static_cast<uint32_t>(sls_[0]) / BLK_SIZE) : 0U;
             if (row0Full < prefixLimit) prefixLimit = row0Full;
@@ -302,12 +366,11 @@ private:
                     if (rowEndBlks[b] > blkBase) {
                         uint32_t rRem = rowEndBlks[b] - blkBase;
                         lens[j] = (rRem < chunkCap) ? rRem : chunkCap;
-                        CopyBtSliceAligned(ubInt, (1U + j) * kRowSlot, b, blkBase, lens[j], shs[j]);
                         anyLoad = true;
                     } else {
                         lens[j] = 0U;
-                        shs[j] = 0U;
                     }
+                    shs[j] = 0U;
                 }
                 if (!anyLoad) {
                     for (uint32_t j = 0U; j < cnt; ++j) {
@@ -317,43 +380,112 @@ private:
                     }
                     continue;
                 }
-                SetFlag<HardEvent::MTE2_S>(0);
-                WaitFlag<HardEvent::MTE2_S>(0);
+
+                // Zero chunk slots in PIPE_V (unused tails stay 0, which is valid [0, numKvBlocks)), then load via MTE2.
+                Duplicate<int32_t>(ubInt[kRowSlot], 0, cnt * kRowSlot);
+                SetFlag<HardEvent::V_MTE2>(0);
+                WaitFlag<HardEvent::V_MTE2>(0);
                 for (uint32_t j = 0U; j < cnt; ++j) {
-                    uint32_t b = bStart + j;
-                    uint32_t curLen = lens[j];
-                    const uint32_t rBase = (1U + j) * kRowSlot + shs[j];
-                    for (uint32_t k = 0U; k < curLen; ++k) {
-                        int32_t blkId = ubInt.GetValue(rBase + k);
-                        if (blkId < 0 || static_cast<uint32_t>(blkId) >= td_.numKvBlocks) {
-                            uint32_t validBlks = blkBase + k;
-                            rowEndBlks[b] = validBlks;
-                            int32_t newSl = static_cast<int32_t>(validBlks * BLK_SIZE);
-                            if (sls_[b] > newSl) sls_[b] = newSl;
-                            curLen = k;
-                            break;
-                        }
+                    if (lens[j] > 0U) {
+                        CopyBtSliceAligned(ubInt, (1U + j) * kRowSlot, bStart + j, blkBase, lens[j], shs[j]);
                     }
-                    const uint32_t bFull = (sls_[b] > 0) ? (static_cast<uint32_t>(sls_[b]) / BLK_SIZE) : 0U;
-                    if (bFull < prefixLimit) prefixLimit = bFull;
-                    // Monotonically tighten prefixLimit across EVERY row (never stop checking later rows!)
-                    if (prefixLimit > blkBase) {
-                        uint32_t cmpEnd = prefixLimit - blkBase;
-                        if (cmpEnd > row0Len) cmpEnd = row0Len;
-                        if (cmpEnd > curLen) cmpEnd = curLen;
-                        for (uint32_t k = 0U; k < cmpEnd; ++k) {
-                            if (ubInt.GetValue(rBase + k) != ubInt.GetValue(sh0 + k)) {
-                                prefixLimit = blkBase + k;
+                }
+                SetFlag<HardEvent::MTE2_V>(0);
+                WaitFlag<HardEvent::MTE2_V>(0);
+
+                // Vector B03 check: fold Min/Max across all cnt rows simultaneously (~18 vector ops).
+                Min(vMin[0], ubInt[kRowSlot], ubInt[kRowSlot], kRowSlot);
+                Max(vMax[0], ubInt[kRowSlot], ubInt[kRowSlot], kRowSlot);
+                PipeBarrier<PIPE_V>();
+                for (uint32_t j = 1U; j < cnt; ++j) {
+                    const uint32_t rOff = (1U + j) * kRowSlot;
+                    Min(vMin[0], vMin[0], ubInt[rOff], kRowSlot);
+                    Max(vMax[0], vMax[0], ubInt[rOff], kRowSlot);
+                    PipeBarrier<PIPE_V>();
+                }
+                int32_t cMin = 0;
+                int32_t cMax = 0;
+                FoldMinMax384(vMin, vMax, vRed0, vRed1, cMin, cMax);
+
+                // Slow scalar B03 clamp ONLY when an invalid block ID actually exists in this chunk!
+                if (cMin < 0 || static_cast<uint32_t>(cMax) >= td_.numKvBlocks) {
+                    PipeBarrier<PIPE_ALL>();
+                    for (uint32_t j = 0U; j < cnt; ++j) {
+                        uint32_t b = bStart + j;
+                        uint32_t curLen = lens[j];
+                        const uint32_t rBase = (1U + j) * kRowSlot + shs[j];
+                        for (uint32_t k = 0U; k < curLen; ++k) {
+                            int32_t blkId = ubInt.GetValue(rBase + k);
+                            if (blkId < 0 || static_cast<uint32_t>(blkId) >= td_.numKvBlocks) {
+                                uint32_t validBlks = blkBase + k;
+                                rowEndBlks[b] = validBlks;
+                                int32_t newSl = static_cast<int32_t>(validBlks * BLK_SIZE);
+                                if (sls_[b] > newSl) sls_[b] = newSl;
+                                lens[j] = k;
                                 break;
                             }
                         }
                     }
                 }
-                SetFlag<HardEvent::S_MTE2>(0);
-                WaitFlag<HardEvent::S_MTE2>(0);
+
+                // Tighten prefixLimit by every row's valid full-block count first.
+                uint32_t minChunkLen = row0Len;
+                for (uint32_t j = 0U; j < cnt; ++j) {
+                    uint32_t b = bStart + j;
+                    const uint32_t bFull = (sls_[b] > 0) ? (static_cast<uint32_t>(sls_[b]) / BLK_SIZE) : 0U;
+                    if (bFull < prefixLimit) prefixLimit = bFull;
+                    if (lens[j] < minChunkLen) minChunkLen = lens[j];
+                }
+
+                // Vector B04 exact common prefix check across all cnt rows against row0!
+                if (prefixLimit > blkBase && minChunkLen > 0U) {
+                    uint32_t cmpEnd = prefixLimit - blkBase;
+                    if (cmpEnd > minChunkLen) cmpEnd = minChunkLen;
+                    if (cmpEnd > 0U) {
+                        if (canVecDiff) {
+                            SetFlag<HardEvent::S_V>(0);
+                            WaitFlag<HardEvent::S_V>(0);
+                            Duplicate<int32_t>(vDMin[0], 0, kRowSlot);
+                            Duplicate<int32_t>(vDMax[0], 0, kRowSlot);
+                            PipeBarrier<PIPE_V>();
+                            for (uint32_t j = 0U; j < cnt; ++j) {
+                                Sub(vDiff[0], ubInt[(1U + j) * kRowSlot], ubInt[0], cmpEnd);
+                                PipeBarrier<PIPE_V>();
+                                Min(vDMin[0], vDMin[0], vDiff[0], cmpEnd);
+                                Max(vDMax[0], vDMax[0], vDiff[0], cmpEnd);
+                                PipeBarrier<PIPE_V>();
+                            }
+                            int32_t dMin = 0;
+                            int32_t dMax = 0;
+                            FoldMinMax384(vDMin, vDMax, vRed0, vRed1, dMin, dMax);
+                            if (dMin != 0 || dMax != 0) {
+                                // Only executes when prefixLimit actually shrinks (at most once per shared-prefix batch!).
+                                for (uint32_t k = 0U; k < cmpEnd; ++k) {
+                                    if (vDMin.GetValue(k) != 0 || vDMax.GetValue(k) != 0) {
+                                        prefixLimit = blkBase + k;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (uint32_t j = 0U; j < cnt && prefixLimit > blkBase; ++j) {
+                                uint32_t curEnd = prefixLimit - blkBase;
+                                if (curEnd > minChunkLen) curEnd = minChunkLen;
+                                const uint32_t rBase = (1U + j) * kRowSlot + shs[j];
+                                for (uint32_t k = 0U; k < curEnd; ++k) {
+                                    if (ubInt.GetValue(rBase + k) != ubInt.GetValue(sh0 + k)) {
+                                        prefixLimit = blkBase + k;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SetFlag<HardEvent::S_V>(0);
+                WaitFlag<HardEvent::S_V>(0);
             }
-            SetFlag<HardEvent::S_MTE2>(0);
-            WaitFlag<HardEvent::S_MTE2>(0);
+            PipeBarrier<PIPE_ALL>();
         }
 
         int32_t minSl = sls_[0];
@@ -385,12 +517,12 @@ private:
                 grpEndBlk_[b] = commonBlks_;
             }
             effTailSplits_ = 1U;
-        } else if (maxTailBlks <= 48U) {
-            // Fast path: ALL <=64 rows' tail block_tables fit in sUb_ simultaneously!
-            // 64 rows * 64 int32s = 4,096 int32s = 16 KB (fits in BOTH Key1 16KB and Key2 32KB!)
+        } else if (maxTailBlks <= 48U && (td_.bAct <= 64U || MAX_SUB_M >= 32U)) {
+            // Fast path: ALL <=128 rows' tail block_tables fit in sUb_ simultaneously!
+            // 64 rows * 64 int32s = 16 KB (Key1 16KB); 128 rows * 64 int32s = 32 KB (Key2 32KB)!
             constexpr uint32_t kTailSlot = 64U;
-            uint32_t shs[64];
-            uint32_t endBlks[64];
+            uint32_t shs[128];
+            uint32_t endBlks[128];
             for (uint32_t b = 0U; b < td_.bAct; ++b) {
                 int32_t sl = sls_[b];
                 uint32_t eb = (sl > 0) ? ((static_cast<uint32_t>(sl) + BLK_SIZE - 1U) / BLK_SIZE) : 0U;
@@ -474,7 +606,7 @@ private:
             ComputeEffTailSplits(maxTailBlks);
         }
 
-        // 4. vid_==0 writes compact meta (<= 195 int32s) to wsMetaGm_[cid_ * 256], both AIVs signal AIC!
+        // 4. vid_==0 writes compact meta (<= 387 int32s for B<=128) to wsMetaGm_[cid_ * 512], both AIVs signal AIC!
         if (vid_ == 0U) {
             ubInt.SetValue(0, static_cast<int32_t>(commonBlks_));
             ubInt.SetValue(1, static_cast<int32_t>(nGrp_));
@@ -487,7 +619,7 @@ private:
             SetFlag<HardEvent::S_MTE3>(0);
             WaitFlag<HardEvent::S_MTE3>(0);
             const uint32_t metaCopyN = (3U + nGrp_ * 3U + 7U) & ~7U;
-            DataCopy(wsMetaGm_[static_cast<uint64_t>(cid_) * 256ULL], ubInt[0], metaCopyN);
+            DataCopy(wsMetaGm_[static_cast<uint64_t>(cid_) * 512ULL], ubInt[0], metaCopyN);
             SetFlag<HardEvent::MTE3_V>(0);
             WaitFlag<HardEvent::MTE3_V>(0);
             SetFlag<HardEvent::MTE3_MTE2>(0);
@@ -501,7 +633,7 @@ private:
     __aicore__ inline void RecvMetaAic()
     {
         CrossCoreWaitFlag(FL_P_RDY_0);
-        const uint64_t mBase = static_cast<uint64_t>(cid_) * 256ULL;
+        const uint64_t mBase = static_cast<uint64_t>(cid_) * 512ULL;
         commonBlks_    = static_cast<uint32_t>(wsMetaGm_.GetValue(mBase + 0U));
         nGrp_          = static_cast<uint32_t>(wsMetaGm_.GetValue(mBase + 1U));
         effTailSplits_ = static_cast<uint32_t>(wsMetaGm_.GetValue(mBase + 2U));
@@ -1650,10 +1782,10 @@ private:
     uint32_t commonBlks_ = 0;
     uint32_t nGrp_ = 0;
     uint32_t effTailSplits_ = 1;
-    uint32_t grpStart_[64];
-    uint32_t grpSize_[64];
-    uint32_t grpEndBlk_[64];
-    int32_t  sls_[64];
+    uint32_t grpStart_[128];
+    uint32_t grpSize_[128];
+    uint32_t grpEndBlk_[128];
+    int32_t  sls_[128];
 
     uint64_t wsSStride_ = 0;
     uint64_t wsPStride_ = 0;

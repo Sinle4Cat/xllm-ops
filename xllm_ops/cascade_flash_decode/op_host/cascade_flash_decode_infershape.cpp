@@ -36,7 +36,7 @@ static ge::graphStatus CascadeFlashDecodeInferShape(gert::InferShapeContext* con
     const int64_t d0 = qShape->GetDim(0);
     const int64_t d1 = qShape->GetDim(1);
     const int64_t d2 = qShape->GetDim(2);
-    if ((d0 >= 0 && (d0 == 0 || d0 > 64)) ||
+    if ((d0 >= 0 && (d0 == 0 || d0 > 128)) ||
         (d1 >= 0 && d1 != 8) ||
         (d2 >= 0 && d2 != 256)) {
         return ge::GRAPH_FAILED;
