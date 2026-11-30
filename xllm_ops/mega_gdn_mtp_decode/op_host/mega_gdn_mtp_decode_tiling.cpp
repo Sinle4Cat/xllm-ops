@@ -180,19 +180,45 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   }
   const bool is_fla = *fla_ptr;
 
+  const ge::DataType ssm_dtype = context->GetInputDesc(kSsmState)->GetDataType();
+  uint64_t state_key_offset = 0;
+  if (ssm_dtype == ge::DT_FLOAT) {
+    state_key_offset = 0;
+  } else if (ssm_dtype == ge::DT_FLOAT16) {
+    state_key_offset = 10000;
+  } else if (ssm_dtype == ge::DT_BF16) {
+    state_key_offset = 20000;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+
   auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
   const uint32_t aiv_cores = platform.GetCoreNumAiv();
   const uint32_t qk_groups = static_cast<uint32_t>(info.batch_size * info.num_k_heads);
   const uint32_t total_heads = static_cast<uint32_t>(info.batch_size * info.num_v_heads);
   const uint32_t ratio = static_cast<uint32_t>(info.num_v_heads / info.num_k_heads);
 
-  const uint32_t grp_blocks = std::min(qk_groups, aiv_cores);
-  const uint32_t max_heads_grp = ((qk_groups + grp_blocks - 1) / grp_blocks) * ratio;
+  const uint32_t grp_cap = std::min(qk_groups, aiv_cores);
+  const uint32_t max_grps = (qk_groups + grp_cap - 1) / grp_cap;
+  // Tighten active cores when qk_groups divides evenly by max_grps (e.g., 64/2=32
+  // on 48 or 40 AIV) so all active cores do uniform work with less contention.
+  const uint32_t grp_blocks =
+      (qk_groups % max_grps == 0) ? (qk_groups / max_grps) : grp_cap;
+  const uint32_t max_heads_grp = max_grps * ratio;
+
   const uint32_t bal_blocks = std::min(total_heads, aiv_cores);
   const uint32_t max_heads_bal = (total_heads + bal_blocks - 1) / bal_blocks;
 
   const bool split_indices = (info.state_index_width == 2);
-  const bool use_head_balanced = split_indices || (max_heads_bal < max_heads_grp);
+  // In FP32, when 0-SyncAll distributes qk_groups evenly across >= 32 active
+  // cores (high HBM saturation, e.g. B=8 -> 32c on 48-AIV), saving just 1 head
+  // via V-head balancing is offset by SyncAll + convOut GM roundtrip.
+  const bool fp32_even_grp_prefers_nosync =
+      (state_key_offset == 0) && (grp_blocks < grp_cap) && (grp_blocks >= 32) &&
+      (max_heads_bal + 1 == max_heads_grp) && (max_heads_grp >= 4) && (max_heads_grp <= 6);
+  const bool use_head_balanced =
+      split_indices ||
+      ((max_heads_bal < max_heads_grp) && !fp32_even_grp_prefers_nosync);
   const bool is_s4 = (info.sequence_length == 4);
 
   uint64_t tiling_key = 0;
@@ -226,17 +252,6 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                       context->GetRawTilingData()->GetCapacity());
   context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-  const ge::DataType ssm_dtype = context->GetInputDesc(kSsmState)->GetDataType();
-  uint64_t state_key_offset = 0;
-  if (ssm_dtype == ge::DT_FLOAT) {
-    state_key_offset = 0;
-  } else if (ssm_dtype == ge::DT_FLOAT16) {
-    state_key_offset = 10000;
-  } else if (ssm_dtype == ge::DT_BF16) {
-    state_key_offset = 20000;
-  } else {
-    return ge::GRAPH_FAILED;
-  }
   context->SetTilingKey(state_key_offset + tiling_key);
   context->SetBlockDim(block_dim);
 

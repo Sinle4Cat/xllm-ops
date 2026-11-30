@@ -118,6 +118,32 @@ ge::graphStatus GetShapeInfo(gert::TilingContext* context,
   return ge::GRAPH_SUCCESS;
 }
 
+uint32_t CeilDivU32(uint32_t value, uint32_t divisor) {
+  return divisor == 0 ? 0 : (value + divisor - 1) / divisor;
+}
+
+// Compute the smallest batch-aligned active core count (<= aivCoreNum) that
+// keeps the same peak groups-per-core as using all aivCoreNum cores.
+// Adapts automatically to any hardware AIV count (e.g. 48 on 910_93/910B1/B2,
+// 40 on 910B3/B4): guarantees zero batch-boundary crossing so fast Upfront
+// engines stay eligible when aivCoreNum does not divide batchSize (e.g. B=12,16
+// on 40-AIV), and avoids redundant active cores when peak work is unchanged
+// (e.g. B=8, NK=8 -> 32c instead of 48c/40c).
+uint32_t ResolveUpfrontCoreNum(uint32_t batchSize, uint32_t numKHeads,
+                               uint32_t aivCoreNum) {
+  const uint32_t qkGroups = batchSize * numKHeads;
+  if (qkGroups == 0 || aivCoreNum == 0) {
+    return aivCoreNum;
+  }
+  if (qkGroups <= aivCoreNum) {
+    return qkGroups;
+  }
+  const uint32_t maxGrpsAtFull = CeilDivU32(qkGroups, aivCoreNum);
+  const uint32_t minCoresPerBatch = CeilDivU32(numKHeads, maxGrpsAtFull);
+  const uint32_t alignedCores = batchSize * minCoresPerBatch;
+  return (alignedCores <= aivCoreNum) ? alignedCores : aivCoreNum;
+}
+
 bool AllCoresSingleBatchUpfront(uint32_t B, uint32_t NK, uint32_t NV, uint32_t coreNum,
                                 uint32_t maxGrp, uint32_t maxTiles, uint32_t maxHeads) {
   const uint32_t totalGroups = B * NK;
@@ -192,6 +218,9 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
     return ge::GRAPH_FAILED;
   }
 
+  const uint32_t upfrontCoreNum = ResolveUpfrontCoreNum(
+      static_cast<uint32_t>(batchSize), static_cast<uint32_t>(numKHeads),
+      aivCoreNum);
   uint64_t tilingKey = 0;
   uint32_t blockDim = aivCoreNum;
 
@@ -205,17 +234,17 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
     } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
                                           static_cast<uint32_t>(numKHeads),
                                           static_cast<uint32_t>(numVHeads),
-                                          aivCoreNum, 3, 12, 8)) {
-      // Primary B=8, 12, 16 (TP=2, TP=4, NV=8, NonFla) zero-bubble pure-burst engine!
+                                          upfrontCoreNum, 3, 12, 8)) {
+      // Primary zero-bubble pure-burst upfront engine (batch-aligned core count).
       tilingKey = isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla;
-      blockDim = aivCoreNum;
+      blockDim = upfrontCoreNum;
     } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
                                           static_cast<uint32_t>(numKHeads),
                                           static_cast<uint32_t>(numVHeads),
-                                          aivCoreNum, 4, 16, 16)) {
-      // B=24, 27B B=16, NV=32 B=16 upfront coalesced engine
+                                          upfrontCoreNum, 4, 16, 16)) {
+      // Upfront coalesced engine (batch-aligned core count).
       tilingKey = isFla ? kKeyUpfrontCoalescedFla : kKeyUpfrontCoalescedNonFla;
-      blockDim = aivCoreNum;
+      blockDim = upfrontCoreNum;
     } else {
       tilingKey = isFla ? kKeyMultiGrpStreamFla : kKeyMultiGrpStreamNonFla;
       blockDim = aivCoreNum;
@@ -234,9 +263,9 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
     } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
                                           static_cast<uint32_t>(numKHeads),
                                           static_cast<uint32_t>(numVHeads),
-                                          aivCoreNum, 3, 12, 8)) {
+                                          upfrontCoreNum, 3, 12, 8)) {
       tilingKey = stateKeyOffset + (isFla ? kKeyUpfrontPureFla : kKeyUpfrontPureNonFla);
-      blockDim = aivCoreNum;
+      blockDim = upfrontCoreNum;
     } else {
       tilingKey = stateKeyOffset + (isFla ? kKeyMultiGrpStreamFla : kKeyMultiGrpStreamNonFla);
       blockDim = aivCoreNum;
