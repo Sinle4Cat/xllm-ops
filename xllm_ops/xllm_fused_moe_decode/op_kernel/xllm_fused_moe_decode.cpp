@@ -20,7 +20,7 @@ constexpr uint32_t kMPad          = 16U;
 constexpr uint32_t kKSub          = 128U;
 constexpr uint32_t kBSlotElems    = 65536U;          // 128 KB in BF16
 constexpr uint32_t kA1SlotElems   = kMPad * kH;      // 64 KB in BF16 (double-buffered aL1 -> 128KB total)
-constexpr uint32_t kA0SlotStr     = 16384U;          // 32 KB in BF16 (physical L0A Bank 0 / Bank 1)
+constexpr uint32_t kA0SlotStr     = 2048U;           // 4 KB in BF16 (fractals 0..7 vs 8..15 -> disjoint L0A SRAM banks on C220)
 constexpr uint32_t kB0SlotStr     = 16384U;          // 32 KB in BF16 (physical L0B Bank 0 / Bank 1)
 constexpr uint32_t kC0SlotStr     = 16384U;          // 64 KB in FP32 (physical L0C Bank 0 / Bank 1)
 
@@ -28,14 +28,35 @@ constexpr int32_t EV_BL1_0 = 0;
 constexpr int32_t EV_BL1_1 = 1;
 constexpr int32_t EV_AL1_0 = 2;
 constexpr int32_t EV_AL1_1 = 3;
-constexpr int32_t EV_L0_0  = 0;
-constexpr int32_t EV_L0_1  = 1;
+constexpr int32_t EV_L0_0  = 4;
+constexpr int32_t EV_L0_1  = 5;
 constexpr int32_t EV_CL0_0 = 0;
 constexpr int32_t EV_CL0_1 = 1;
 
+__aicore__ inline void PrefetchICache8()
+{
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 2201) || (__NPU_ARCH__ == 3510))
+    AscendC::ICachePreLoad(8);
+#endif
+}
+
+__aicore__ inline void PreloadIdsToDCache(GM_ADDR topk_ids, uint32_t numElems)
+{
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 2201) || (__NPU_ARCH__ == 3510))
+    GlobalTensor<uint64_t> idsU64;
+    idsU64.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(topk_ids));
+    const int64_t totalBytes = static_cast<int64_t>(numElems) * static_cast<int64_t>(sizeof(int32_t));
+    for (int64_t off = 0; off < totalBytes; off += 256) {
+        DataCachePreload(idsU64, off);
+    }
+#else
+    (void)topk_ids;
+    (void)numElems;
+#endif
+}
+
 // ============================================================================
 // Template 1: EP=1 (E=256, kInter=256, kW13N=512, FRACTAL_NZ_NN weights)
-// Exact proven v9 kernel preserved untouched!
 // ============================================================================
 class XllmFusedMoeDecodeKernelEp1 {
 public:
@@ -54,6 +75,7 @@ public:
 
         if ASCEND_IS_AIC {
             cid_ = GetBlockIdx();
+            PreloadIdsToDCache(topk_ids, M_);
         } else {
             aivIdx_ = GetBlockIdx();
             cid_ = aivIdx_ >> 1;
@@ -64,6 +86,9 @@ public:
         wgtGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(topk_weights));
         w13Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w13));
         w2Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w2));
+        // Bypass L2 for one-shot streaming expert weights so activations & workspace stay L2-resident.
+        w13Gm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        w2Gm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         if (hasShared_)     shGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_out));
         if (hasSharedGate_) gwGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_gate_w));
         outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out));
@@ -72,8 +97,6 @@ public:
         wsG1Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ws + td.offWsG1));
         wsActGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(ws + td.offWsAct));
         wsG2Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ws + td.offWsG2));
-
-        BuildActiveExperts();
 
         if ASCEND_IS_AIC {
             pipe_.InitBuffer(aL1Buf_, 2U * kA1SlotElems * sizeof(bfloat16_t));
@@ -94,7 +117,7 @@ public:
             pipe_.InitBuffer(uGateWBuf_,  kH * sizeof(float));
             pipe_.InitBuffer(uBf0Buf_,    kH * sizeof(bfloat16_t));
             pipe_.InitBuffer(uBf1Buf_,    kH * sizeof(bfloat16_t));
-            pipe_.InitBuffer(uOutBfBuf_,  kH * sizeof(bfloat16_t));
+            pipe_.InitBuffer(uOutBfBuf_,  2U * kH * sizeof(bfloat16_t));
             pipe_.InitBuffer(uWorkBuf_,   512U * sizeof(float));
             pipe_.InitBuffer(uProbBfBuf_, kMaxM * sizeof(bfloat16_t));
             pipe_.InitBuffer(uProbFBuf_,  kMaxM * sizeof(float));
@@ -109,10 +132,13 @@ public:
             uProbBf_ = uProbBfBuf_.Get<bfloat16_t>();
             uProbF_  = uProbFBuf_.Get<float>();
         }
+
+        BuildActiveExperts();
     }
 
     __aicore__ inline void Process()
     {
+        PipeBarrier<PIPE_ALL>();
         if ASCEND_IS_AIC { RunStage1Aic(); }
         SyncAll<false>();
         if ASCEND_IS_AIV { RunStage15SwiGluAiv(); }
@@ -125,6 +151,83 @@ public:
 private:
     __aicore__ inline void BuildActiveExperts()
     {
+        if ASCEND_IS_AIV {
+            // Bulk MTE2 load of topk_ids into UB (M_ = T_*8 -> M_*4B = T_*32B, always 32B-aligned).
+            auto uIds = uTmp0_.ReinterpretCast<int32_t>();
+            DataCopy(uIds, idsGm_, M_);
+            SetFlag<HardEvent::MTE2_S>(0);
+            WaitFlag<HardEvent::MTE2_S>(0);
+            if (T_ == 1U) {
+                uint16_t eids[kTopK];
+                bool allDistinct = true;
+                for (uint32_t k = 0; k < kTopK; ++k) {
+                    int32_t e = uIds.GetValue(k);
+                    if (e < 0 || e >= static_cast<int32_t>(kNumExpertsEp1)) e = 0;
+                    eids[k] = static_cast<uint16_t>(e);
+                    for (uint32_t j = 0; j < k; ++j) {
+                        if (eids[j] == eids[k]) allDistinct = false;
+                    }
+                }
+                if (allDistinct) {
+                    nAct_ = kTopK;
+                    nMTiles_ = kTopK;
+                    for (uint32_t k = 0; k < kTopK; ++k) {
+                        actExpId_[k]     = eids[k];
+                        actExpOff_[k]    = static_cast<uint16_t>(k);
+                        actExpCnt_[k]    = 1U;
+                        sortedTok_[k]    = 0U;
+                        origToSorted_[k] = static_cast<uint16_t>(k);
+                        mtExpU_[k]       = static_cast<uint16_t>(k);
+                        mtM0_[k]         = 0U;
+                        mtMc_[k]         = 1U;
+                    }
+                    SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
+                    SetFlag<HardEvent::S_V>(0);    WaitFlag<HardEvent::S_V>(0);
+                    return;
+                }
+            }
+            uint16_t counts[kNumExpertsEp1];
+            uint16_t writePos[kNumExpertsEp1];
+            uint16_t eids[kMaxM];
+            for (uint32_t e = 0; e < kNumExpertsEp1; ++e) counts[e] = 0U;
+            for (uint32_t idx = 0; idx < M_; ++idx) {
+                int32_t e = uIds.GetValue(idx);
+                if (e < 0 || e >= static_cast<int32_t>(kNumExpertsEp1)) e = 0;
+                uint16_t eu = static_cast<uint16_t>(e);
+                eids[idx] = eu;
+                counts[eu] = static_cast<uint16_t>(counts[eu] + 1U);
+            }
+            SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
+            SetFlag<HardEvent::S_V>(0);    WaitFlag<HardEvent::S_V>(0);
+            uint32_t nAct = 0U, off = 0U, nMT = 0U;
+            for (uint32_t e = 0; e < kNumExpertsEp1; ++e) {
+                uint16_t c = counts[e];
+                if (c > 0U) {
+                    actExpId_[nAct]  = static_cast<uint16_t>(e);
+                    actExpOff_[nAct] = static_cast<uint16_t>(off);
+                    actExpCnt_[nAct] = c;
+                    writePos[e]      = static_cast<uint16_t>(off);
+                    for (uint32_t m0 = 0U; m0 < c; m0 += kMPad) {
+                        uint32_t rem = c - m0;
+                        mtExpU_[nMT] = static_cast<uint16_t>(nAct);
+                        mtM0_[nMT]   = static_cast<uint16_t>(m0);
+                        mtMc_[nMT]   = static_cast<uint16_t>(rem < kMPad ? rem : kMPad);
+                        ++nMT;
+                    }
+                    off += c;
+                    ++nAct;
+                }
+            }
+            nAct_ = nAct;
+            nMTiles_ = nMT;
+            for (uint32_t idx = 0; idx < M_; ++idx) {
+                uint16_t pos = writePos[eids[idx]];
+                writePos[eids[idx]] = static_cast<uint16_t>(pos + 1U);
+                sortedTok_[pos]    = static_cast<uint16_t>(idx >> 3);
+                origToSorted_[idx] = pos;
+            }
+            return;
+        }
         if (T_ == 1U) {
             uint16_t eids[kTopK];
             bool allDistinct = true;
@@ -231,6 +334,7 @@ private:
         p.dilationFilterW = 1; p.dilationFilterH = 1;
         p.enTranspose = 1; p.fMatrixCtrl = 0;
         p.channelSize = static_cast<uint16_t>(nSub);
+        // Serialize LoadData2D(L0A) vs LoadData3D(L0B) on MTE1 to avoid L0A MTE conflict on dav_c220.
         PipeBarrier<PIPE_MTE1>();
         LoadData(dstL0B, srcBL1, p);
         PipeBarrier<PIPE_MTE1>();
@@ -327,26 +431,27 @@ private:
             const auto curAL1 = aL1_[aSlot * kA1SlotElems];
             const auto curBL1 = bL1_[bSlot * kBSlotElems];
             const int32_t evC = (cSlot == 0U) ? EV_CL0_0 : EV_CL0_1;
+            const auto curCL0 = cL0_[cSlot * kC0SlotStr];
             WaitFlag<HardEvent::FIX_M>(evC);
+            // EP1 Stage1 (M=16, N=32 -> M_blk*N_blk=2): pair-wise 2-slot L0 ping-pong avoids
+            // narrow-N Mmad/MTE1 L0 conflict on dav_c220 while overlapping slot-1 load with slot-0 Mmad.
             for (uint32_t ks = 0U; ks < kSubPer; ks += 2U) {
-                const uint32_t k0Blk0 = ks * 8U;
-                const uint32_t k0Blk1 = k0Blk0 + 8U;
-                LoadA16x128(aL0_[0], curAL1, k0Blk0);
+                LoadA16x128(aL0_[0], curAL1, ks * 8U);
                 LoadB128xN(bL0_[0], curBL1, ks * kKSub, kH, kN1Sub);
                 SetFlag<HardEvent::MTE1_M>(EV_L0_0);
-                LoadA16x128(aL0_[kA0SlotStr], curAL1, k0Blk1);
+                LoadA16x128(aL0_[kA0SlotStr], curAL1, (ks + 1U) * 8U);
                 LoadB128xN(bL0_[kB0SlotStr], curBL1, (ks + 1U) * kKSub, kH, kN1Sub);
                 SetFlag<HardEvent::MTE1_M>(EV_L0_1);
                 WaitFlag<HardEvent::MTE1_M>(EV_L0_0);
                 PipeBarrier<PIPE_M>();
                 MmadParams mp0; mp0.m = kMPad; mp0.n = kN1Sub; mp0.k = kKSub;
                 mp0.cmatrixInitVal = (ks == 0U); mp0.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[0], bL0_[0], mp0);
+                Mmad(curCL0, aL0_[0], bL0_[0], mp0);
                 PipeBarrier<PIPE_M>();
                 WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
                 MmadParams mp1; mp1.m = kMPad; mp1.n = kN1Sub; mp1.k = kKSub;
                 mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
+                Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
                 PipeBarrier<PIPE_M>();
                 SetFlag<HardEvent::M_MTE1>(EV_L0_0);
                 WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
@@ -360,7 +465,7 @@ private:
             fp.nSize = kN1Sub; fp.mSize = static_cast<uint16_t>(mc);
             fp.srcStride = kMPad; fp.dstStride = kW13NEp1; fp.ndNum = 1U;
             Fixpipe(wsG1Gm_[static_cast<uint64_t>(off) * kW13NEp1 + ic * kN1Sub],
-                    cL0_[cSlot * kC0SlotStr], fp);
+                    curCL0, fp);
             SetFlag<HardEvent::FIX_M>(evC);
             SetFlag<HardEvent::FIX_MTE1>(evC);
             WaitFlag<HardEvent::FIX_MTE1>(evC);
@@ -382,6 +487,8 @@ private:
         const uint32_t rCnt   = base + (aivIdx_ < rem ? 1U : 0U);
         if (rCnt == 0U) return;
         constexpr uint32_t kBatchR = 4U;
+        SetFlag<HardEvent::MTE3_V>(0); SetFlag<HardEvent::MTE3_V>(1);
+        uint32_t outSlot = 0U;
         for (uint32_t r0 = rStart; r0 < rStart + rCnt; r0 += kBatchR) {
             const uint32_t nr = (r0 + kBatchR <= rStart + rCnt) ? kBatchR : (rStart + rCnt - r0);
             DataCopy(uTmp0_, wsG1Gm_[static_cast<uint64_t>(r0) * kW13NEp1], nr * kW13NEp1);
@@ -397,12 +504,18 @@ private:
             Adds(uTmp0_, uTmp0_, 1.0f, nElems); PipeBarrier<PIPE_V>();
             Div(uAcc_, uAcc_, uTmp0_, nElems);  PipeBarrier<PIPE_V>();
             Mul(uAcc_, uAcc_, uTmp1_, nElems);  PipeBarrier<PIPE_V>();
-            Cast(uOutBf_, uAcc_, RoundMode::CAST_RINT, nElems);
-            SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
-            DataCopy(wsActGm_[static_cast<uint64_t>(r0) * kInterEp1], uOutBf_, nElems);
-            SetFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(0);
+            const int32_t evOut = static_cast<int32_t>(outSlot);
+            auto curOut = uOutBf_[outSlot * kH];
+            WaitFlag<HardEvent::MTE3_V>(evOut);
+            Cast(curOut, uAcc_, RoundMode::CAST_RINT, nElems);
+            SetFlag<HardEvent::V_MTE3>(evOut); WaitFlag<HardEvent::V_MTE3>(evOut);
+            DataCopy(wsActGm_[static_cast<uint64_t>(r0) * kInterEp1], curOut, nElems);
+            SetFlag<HardEvent::MTE3_V>(evOut);
             SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
+            outSlot ^= 1U;
         }
+        WaitFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(1);
+        PipeBarrier<PIPE_ALL>();
     }
 
     __aicore__ inline void RunStage2Aic()
@@ -479,7 +592,9 @@ private:
             for (uint32_t h = 0U; h < nHalves; ++h) {
                 const auto subBL1 = curBL1[h * (128U * kInterEp1)];
                 const int32_t evC = (cSlot == 0U) ? EV_CL0_0 : EV_CL0_1;
+                const auto curCL0 = cL0_[cSlot * kC0SlotStr];
                 WaitFlag<HardEvent::FIX_M>(evC);
+
                 LoadA16x128(aL0_[0], curAL1, 0U);
                 LoadB128xN(bL0_[0], subBL1, 0U, kInterEp1, 128U);
                 SetFlag<HardEvent::MTE1_M>(EV_L0_0);
@@ -490,16 +605,17 @@ private:
                 PipeBarrier<PIPE_M>();
                 MmadParams mp0; mp0.m = kMPad; mp0.n = 128U; mp0.k = kKSub;
                 mp0.cmatrixInitVal = true; mp0.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[0], bL0_[0], mp0);
+                Mmad(curCL0, aL0_[0], bL0_[0], mp0);
                 PipeBarrier<PIPE_M>();
                 WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
                 MmadParams mp1; mp1.m = kMPad; mp1.n = 128U; mp1.k = kKSub;
                 mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
+                Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
                 PipeBarrier<PIPE_M>();
                 SetFlag<HardEvent::M_MTE1>(EV_L0_0);
                 WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
                 PipeBarrier<PIPE_MTE1>();
+
                 if (h + 1U == nHalves) {
                     SetFlag<HardEvent::MTE1_MTE2>(evB);
                     if (lastOfMt) SetFlag<HardEvent::MTE1_MTE2>(evA);
@@ -510,7 +626,7 @@ private:
                 fp.nSize = 128U; fp.mSize = static_cast<uint16_t>(mc);
                 fp.srcStride = kMPad; fp.dstStride = kH; fp.ndNum = 1U;
                 Fixpipe(wsG2Gm_[static_cast<uint64_t>(off) * kH + nb * n2Sub + h * 128U],
-                        cL0_[cSlot * kC0SlotStr], fp);
+                        curCL0, fp);
                 SetFlag<HardEvent::FIX_M>(evC);
                 SetFlag<HardEvent::FIX_MTE1>(evC);
                 WaitFlag<HardEvent::FIX_MTE1>(evC);
@@ -552,6 +668,8 @@ private:
         }
         SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
 
+        SetFlag<HardEvent::MTE3_V>(0); SetFlag<HardEvent::MTE3_V>(1);
+        uint32_t outSlot = 0U;
         uint32_t cachedGateTok = 0xFFFFFFFFU;
         float cachedGScale = 1.0f;
         for (uint32_t ti = 0U; ti < taskCnt; ++ti) {
@@ -559,6 +677,7 @@ private:
             const uint32_t t = task / chunksH;
             const uint32_t hOff = (task % chunksH) * hLen;
             if (hasSharedGate_ && t != cachedGateTok) {
+                SetFlag<HardEvent::V_MTE2>(3); WaitFlag<HardEvent::V_MTE2>(3);
                 DataCopy(uBf0_, hidGm_[static_cast<uint64_t>(t) * kH], kH);
                 SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
                 Cast(uTmp0_, uBf0_, RoundMode::CAST_NONE, kH);
@@ -608,17 +727,23 @@ private:
             if (hasShared_) {
                 WaitFlag<HardEvent::MTE2_V>(2);
                 Cast(uTmp0_, uBf1_, RoundMode::CAST_NONE, hLen);
+                SetFlag<HardEvent::V_MTE2>(2); WaitFlag<HardEvent::V_MTE2>(2);
                 PipeBarrier<PIPE_V>();
                 if (hasSharedGate_) Axpy(uAcc_, uTmp0_, cachedGScale, hLen);
                 else                Add(uAcc_, uAcc_, uTmp0_, hLen);
                 PipeBarrier<PIPE_V>();
             }
-            Cast(uOutBf_, uAcc_, RoundMode::CAST_RINT, hLen);
-            SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
-            DataCopy(outGm_[static_cast<uint64_t>(t) * kH + hOff], uOutBf_, hLen);
-            SetFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(0);
-            SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
+            const int32_t evOut = static_cast<int32_t>(outSlot);
+            auto curOut = uOutBf_[outSlot * kH];
+            WaitFlag<HardEvent::MTE3_V>(evOut);
+            Cast(curOut, uAcc_, RoundMode::CAST_RINT, hLen);
+            SetFlag<HardEvent::V_MTE3>(evOut); WaitFlag<HardEvent::V_MTE3>(evOut);
+            DataCopy(outGm_[static_cast<uint64_t>(t) * kH + hOff], curOut, hLen);
+            SetFlag<HardEvent::MTE3_V>(evOut);
+            outSlot ^= 1U;
         }
+        WaitFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(1);
+        PipeBarrier<PIPE_ALL>();
     }
 
     XllmFusedMoeDecodeTilingData td_;
@@ -676,6 +801,7 @@ public:
 
         if ASCEND_IS_AIC {
             cid_ = GetBlockIdx();
+            PreloadIdsToDCache(topk_ids, M_);
         } else {
             aivIdx_ = GetBlockIdx();
             cid_ = aivIdx_ >> 1;
@@ -686,6 +812,9 @@ public:
         wgtGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(topk_weights));
         w13Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w13));
         w2Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w2));
+        // Bypass L2 for one-shot streaming expert weights so activations & workspace stay L2-resident.
+        w13Gm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        w2Gm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         if (hasShared_)     shGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_out));
         if (hasSharedGate_) gwGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_gate_w));
         outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out));
@@ -694,8 +823,6 @@ public:
         wsG1Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ws + td.offWsG1));
         wsActGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(ws + td.offWsAct));
         wsG2Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ws + td.offWsG2));
-
-        BuildActiveExpertsEp2();
 
         if ASCEND_IS_AIC {
             pipe_.InitBuffer(aL1Buf_, 2U * kA1SlotElems * sizeof(bfloat16_t));
@@ -716,7 +843,7 @@ public:
             pipe_.InitBuffer(uGateWBuf_,  kH * sizeof(float));
             pipe_.InitBuffer(uBf0Buf_,    kH * sizeof(bfloat16_t));
             pipe_.InitBuffer(uBf1Buf_,    kH * sizeof(bfloat16_t));
-            pipe_.InitBuffer(uOutBfBuf_,  kH * sizeof(bfloat16_t));
+            pipe_.InitBuffer(uOutBfBuf_,  2U * kH * sizeof(bfloat16_t));
             pipe_.InitBuffer(uWorkBuf_,   512U * sizeof(float));
             pipe_.InitBuffer(uProbBfBuf_, kMaxM * sizeof(bfloat16_t));
             pipe_.InitBuffer(uProbFBuf_,  kMaxM * sizeof(float));
@@ -731,6 +858,8 @@ public:
             uProbBf_ = uProbBfBuf_.Get<bfloat16_t>();
             uProbF_  = uProbFBuf_.Get<float>();
         }
+
+        BuildActiveExpertsEp2();
     }
 
     __aicore__ inline void Process()
@@ -762,19 +891,44 @@ private:
         uint16_t localIds[kMaxM];
         for (uint32_t e = 0; e < kNumExpertsEp2; ++e) counts[e] = 0U;
 
-        for (uint32_t idx = 0; idx < M_; ++idx) {
-            int32_t e = idsGm_.GetValue(idx);
-            if (e >= epStart_ && e < epEnd_) {
-                uint32_t le32 = static_cast<uint32_t>(e - epStart_);
-                if (le32 < kNumExpertsEp2) {
-                    uint16_t le = static_cast<uint16_t>(le32);
-                    localIds[idx] = le;
-                    counts[le] = static_cast<uint16_t>(counts[le] + 1U);
+        if ASCEND_IS_AIV {
+            // Bulk MTE2 load of topk_ids into UB (M_ = T_*8 -> M_*4B = T_*32B, always 32B-aligned).
+            auto uIds = uTmp0_.ReinterpretCast<int32_t>();
+            DataCopy(uIds, idsGm_, M_);
+            SetFlag<HardEvent::MTE2_S>(0);
+            WaitFlag<HardEvent::MTE2_S>(0);
+            for (uint32_t idx = 0; idx < M_; ++idx) {
+                int32_t e = uIds.GetValue(idx);
+                if (e >= epStart_ && e < epEnd_) {
+                    uint32_t le32 = static_cast<uint32_t>(e - epStart_);
+                    if (le32 < kNumExpertsEp2) {
+                        uint16_t le = static_cast<uint16_t>(le32);
+                        localIds[idx] = le;
+                        counts[le] = static_cast<uint16_t>(counts[le] + 1U);
+                    } else {
+                        localIds[idx] = 0xFFFFU;
+                    }
                 } else {
                     localIds[idx] = 0xFFFFU;
                 }
-            } else {
-                localIds[idx] = 0xFFFFU;
+            }
+            SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
+            SetFlag<HardEvent::S_V>(0);    WaitFlag<HardEvent::S_V>(0);
+        } else {
+            for (uint32_t idx = 0; idx < M_; ++idx) {
+                int32_t e = idsGm_.GetValue(idx);
+                if (e >= epStart_ && e < epEnd_) {
+                    uint32_t le32 = static_cast<uint32_t>(e - epStart_);
+                    if (le32 < kNumExpertsEp2) {
+                        uint16_t le = static_cast<uint16_t>(le32);
+                        localIds[idx] = le;
+                        counts[le] = static_cast<uint16_t>(counts[le] + 1U);
+                    } else {
+                        localIds[idx] = 0xFFFFU;
+                    }
+                } else {
+                    localIds[idx] = 0xFFFFU;
+                }
             }
         }
 
@@ -833,9 +987,7 @@ private:
         LoadData2DParams p;
         p.startIndex = static_cast<uint16_t>(k0Blk);
         p.repeatTimes = 8; p.srcStride = 1; p.dstGap = 0; p.ifTranspose = false;
-        PipeBarrier<PIPE_MTE1>();
         LoadData(dstL0A, srcAL1, p);
-        PipeBarrier<PIPE_MTE1>();
     }
 
     // Load B [128, nSub] from L1 into L0B:
@@ -857,9 +1009,7 @@ private:
             p.dilationFilterW = 1; p.dilationFilterH = 1;
             p.enTranspose = 1; p.fMatrixCtrl = 0;
             p.channelSize = static_cast<uint16_t>(nSub);
-            PipeBarrier<PIPE_MTE1>();
             LoadData(dstL0B, srcBL1, p);
-            PipeBarrier<PIPE_MTE1>();
             return;
         }
         const uint32_t n1 = nSub >> 4;
@@ -870,9 +1020,7 @@ private:
         p.srcStride = 1;
         p.dstGap = 0;
         p.ifTranspose = false;
-        PipeBarrier<PIPE_MTE1>();
         LoadData(dstL0B, srcBL1, p);
-        PipeBarrier<PIPE_MTE1>();
     }
 
     // Prefetch half of K (K_half=1024 -> 64 K1 blocks) x nSub=64 = 65536 bf16 (128 KB):
@@ -972,9 +1120,7 @@ private:
         p.srcStride   = 1;
         p.dstGap      = 0;
         p.ifTranspose = false;
-        PipeBarrier<PIPE_MTE1>();
         LoadData(dstL0A, srcAL1, p);
-        PipeBarrier<PIPE_MTE1>();
     }
 
     // Load packed [64_K, 256_N] (64 fractals = 32 KB) from bL1 -> L0B:
@@ -994,9 +1140,7 @@ private:
             p.dilationFilterW = 1; p.dilationFilterH = 1;
             p.enTranspose = 1; p.fMatrixCtrl = 0;
             p.channelSize = 256;
-            PipeBarrier<PIPE_MTE1>();
             LoadData(dstL0B, srcBL1, p);
-            PipeBarrier<PIPE_MTE1>();
             return;
         }
         LoadData2DParams p;
@@ -1005,9 +1149,7 @@ private:
         p.srcStride   = 1;
         p.dstGap      = 0;
         p.ifTranspose = false;
-        PipeBarrier<PIPE_MTE1>();
         LoadData(dstL0B, srcBL1, p);
-        PipeBarrier<PIPE_MTE1>();
     }
 
     // Prefetch 128KB tile [kChunk=256 (16 K1), nSub=256 (16 N1)] from w13:
@@ -1094,9 +1236,9 @@ private:
         DataCopy(dstBL1, w2Gm_[expBase + kBase + nBase], dp);
     }
 
-    // ===================== Stage 1 EP=2 N=256 8KB-BURST BALANCED MODE (v12) =====================
+    // ===================== Stage 1 EP=2 N=256 8KB-BURST BALANCED MODE (v12+) =====================
     // 4 N-chunks/expert -> 94%+ load balance across 24 AIC cores for nMTiles >= 12 (T=4,8,16,32,64!)
-    // 4x larger HBM bursts (8KB vs 2KB), 4x fewer aL1 reloads, single-instruction LoadData2D(64)!
+    // True 2-slot L0A/L0B ping-pong + M_blk*N_blk=16 (>=10) lock-free Mmad accumulation!
     __aicore__ inline void RunStage1AicEp2N256()
     {
         constexpr uint32_t kN1Sub    = 256U;
@@ -1110,6 +1252,7 @@ private:
 
         SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        SetFlag<HardEvent::M_MTE1>(EV_L0_0);     SetFlag<HardEvent::M_MTE1>(EV_L0_1);
         SetFlag<HardEvent::FIX_M>(EV_CL0_0);     SetFlag<HardEvent::FIX_M>(EV_CL0_1);
 
         {
@@ -1144,7 +1287,7 @@ private:
             const auto curAL1 = aL1_[aSlot * kA1SlotElems];
             const auto curCL0 = cL0_[cSlot * kC0SlotStr];
 
-            // 8 kChunks of 256 K (= 2048 K), 100% double-buffered in bL1[0]/bL1[1]
+            // 8 kChunks of 256 K (= 2048 K), 100% double-buffered in bL1[0]/bL1[1] + L0A/L0B[0/1]
             for (uint32_t kc = 0U; kc < 8U; ++kc) {
                 const int32_t  evB    = (bSlot == 0U) ? EV_BL1_0 : EV_BL1_1;
                 const uint32_t nbSlot = 1U - bSlot;
@@ -1173,20 +1316,27 @@ private:
                 WaitFlag<HardEvent::MTE2_MTE1>(evB);
                 const auto curBL1 = bL1_[bSlot * kBSlotElems];
 
-                // 4 sub-steps of kSub=64 (strict single-slot L0A/L0B -> zero MTE1/M conflict)
-                for (uint32_t ks = 0U; ks < 4U; ++ks) {
+                // 4 sub-steps of kSub=64 with static 2-slot L0A/L0B ping-pong (M_blk*N_blk=16 >= 10)
+                for (uint32_t ks = 0U; ks < 4U; ks += 2U) {
+                    WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
                     LoadA16x64(aL0_[0], curAL1, (kc * 16U) + ks * 4U);
                     LoadB64x256_Ep2(bL0_[0], curBL1, ks);
-                    SetFlag<HardEvent::MTE1_M>(4);
-                    WaitFlag<HardEvent::MTE1_M>(4);
-                    PipeBarrier<PIPE_M>();
-                    MmadParams mp; mp.m = kMPad; mp.n = kN1Sub; mp.k = 64U;
-                    mp.cmatrixInitVal = (kc == 0U && ks == 0U); mp.cmatrixSource = false;
-                    Mmad(curCL0, aL0_[0], bL0_[0], mp);
-                    PipeBarrier<PIPE_M>();
-                    SetFlag<HardEvent::M_MTE1>(4);
-                    WaitFlag<HardEvent::M_MTE1>(4);
-                    PipeBarrier<PIPE_MTE1>();
+                    SetFlag<HardEvent::MTE1_M>(EV_L0_0);
+                    WaitFlag<HardEvent::MTE1_M>(EV_L0_0);
+                    MmadParams mp0; mp0.m = kMPad; mp0.n = kN1Sub; mp0.k = 64U;
+                    mp0.cmatrixInitVal = (kc == 0U && ks == 0U); mp0.cmatrixSource = false;
+                    Mmad(curCL0, aL0_[0], bL0_[0], mp0);
+                    SetFlag<HardEvent::M_MTE1>(EV_L0_0);
+
+                    WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
+                    LoadA16x64(aL0_[kA0SlotStr], curAL1, (kc * 16U) + (ks + 1U) * 4U);
+                    LoadB64x256_Ep2(bL0_[kB0SlotStr], curBL1, ks + 1U);
+                    SetFlag<HardEvent::MTE1_M>(EV_L0_1);
+                    WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
+                    MmadParams mp1; mp1.m = kMPad; mp1.n = kN1Sub; mp1.k = 64U;
+                    mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
+                    Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
+                    SetFlag<HardEvent::M_MTE1>(EV_L0_1);
                 }
                 SetFlag<HardEvent::MTE1_MTE2>(evB);
                 bSlot = nbSlot;
@@ -1200,19 +1350,18 @@ private:
             fp.srcStride = kMPad; fp.dstStride = kW13NEp2; fp.ndNum = 1U;
             Fixpipe(wsG1Gm_[static_cast<uint64_t>(off) * kW13NEp2 + ic * kN1Sub], curCL0, fp);
             SetFlag<HardEvent::FIX_M>(evC);
-            SetFlag<HardEvent::FIX_MTE1>(evC);
-            WaitFlag<HardEvent::FIX_MTE1>(evC);
             cSlot ^= 1U;
             if (lastOfMt) aSlot ^= 1U;
         }
 
         WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        WaitFlag<HardEvent::M_MTE1>(EV_L0_0);     WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
         WaitFlag<HardEvent::FIX_M>(EV_CL0_0);     WaitFlag<HardEvent::FIX_M>(EV_CL0_1);
         PipeBarrier<PIPE_ALL>();
     }
 
-    // ===================== Stage 2 EP=2 N=256 8KB-BURST BALANCED MODE (v12) =====================
+    // ===================== Stage 2 EP=2 N=256 8KB-BURST BALANCED MODE (v12+) =====================
     // 8 N-chunks/expert -> 97% load balance across 24 AIC cores, 8KB bursts, 2 kChunks (kh=0,1)
     __aicore__ inline void RunStage2AicEp2N256()
     {
@@ -1228,6 +1377,7 @@ private:
 
         SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        SetFlag<HardEvent::M_MTE1>(EV_L0_0);     SetFlag<HardEvent::M_MTE1>(EV_L0_1);
         SetFlag<HardEvent::FIX_M>(EV_CL0_0);     SetFlag<HardEvent::FIX_M>(EV_CL0_1);
 
         {
@@ -1297,19 +1447,26 @@ private:
                 WaitFlag<HardEvent::MTE2_MTE1>(evB);
                 const auto curBL1 = bL1_[bSlot * kBSlotElems];
 
-                for (uint32_t ks = 0U; ks < 4U; ++ks) {
+                for (uint32_t ks = 0U; ks < 4U; ks += 2U) {
+                    WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
                     LoadA16x64(aL0_[0], curAL1, (kh * 16U) + ks * 4U);
                     LoadB64x256_Ep2(bL0_[0], curBL1, ks);
-                    SetFlag<HardEvent::MTE1_M>(4);
-                    WaitFlag<HardEvent::MTE1_M>(4);
-                    PipeBarrier<PIPE_M>();
-                    MmadParams mp; mp.m = kMPad; mp.n = kN2Sub; mp.k = 64U;
-                    mp.cmatrixInitVal = (kh == 0U && ks == 0U); mp.cmatrixSource = false;
-                    Mmad(curCL0, aL0_[0], bL0_[0], mp);
-                    PipeBarrier<PIPE_M>();
-                    SetFlag<HardEvent::M_MTE1>(4);
-                    WaitFlag<HardEvent::M_MTE1>(4);
-                    PipeBarrier<PIPE_MTE1>();
+                    SetFlag<HardEvent::MTE1_M>(EV_L0_0);
+                    WaitFlag<HardEvent::MTE1_M>(EV_L0_0);
+                    MmadParams mp0; mp0.m = kMPad; mp0.n = kN2Sub; mp0.k = 64U;
+                    mp0.cmatrixInitVal = (kh == 0U && ks == 0U); mp0.cmatrixSource = false;
+                    Mmad(curCL0, aL0_[0], bL0_[0], mp0);
+                    SetFlag<HardEvent::M_MTE1>(EV_L0_0);
+
+                    WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
+                    LoadA16x64(aL0_[kA0SlotStr], curAL1, (kh * 16U) + (ks + 1U) * 4U);
+                    LoadB64x256_Ep2(bL0_[kB0SlotStr], curBL1, ks + 1U);
+                    SetFlag<HardEvent::MTE1_M>(EV_L0_1);
+                    WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
+                    MmadParams mp1; mp1.m = kMPad; mp1.n = kN2Sub; mp1.k = 64U;
+                    mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
+                    Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
+                    SetFlag<HardEvent::M_MTE1>(EV_L0_1);
                 }
                 SetFlag<HardEvent::MTE1_MTE2>(evB);
                 bSlot = nbSlot;
@@ -1323,19 +1480,18 @@ private:
             fp.srcStride = kMPad; fp.dstStride = kH; fp.ndNum = 1U;
             Fixpipe(wsG2Gm_[static_cast<uint64_t>(off) * kH + nb * kN2Sub], curCL0, fp);
             SetFlag<HardEvent::FIX_M>(evC);
-            SetFlag<HardEvent::FIX_MTE1>(evC);
-            WaitFlag<HardEvent::FIX_MTE1>(evC);
             cSlot ^= 1U;
             if (lastOfMt) aSlot ^= 1U;
         }
 
         WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        WaitFlag<HardEvent::M_MTE1>(EV_L0_0);     WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
         WaitFlag<HardEvent::FIX_M>(EV_CL0_0);     WaitFlag<HardEvent::FIX_M>(EV_CL0_1);
         PipeBarrier<PIPE_ALL>();
     }
 
-    // ===================== Stage 1 EP=2: w13 [128, 1024, 2048] FRACTAL_NZ_NT =====================
+    // ===================== Stage 1 EP=2: w13 [128, 1024, 2048] / [128, 2048, 1024] =====================
     __aicore__ inline void RunStage1AicEp2()
     {
         constexpr uint32_t kN1Sub    = 64U;
@@ -1349,6 +1505,7 @@ private:
 
         SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        SetFlag<HardEvent::M_MTE1>(EV_L0_0);     SetFlag<HardEvent::M_MTE1>(EV_L0_1);
         SetFlag<HardEvent::FIX_M>(EV_CL0_0);     SetFlag<HardEvent::FIX_M>(EV_CL0_1);
 
         const bool singleTokReuse = (T_ == 1U);
@@ -1389,20 +1546,30 @@ private:
             WaitFlag<HardEvent::FIX_M>(evC);
 
             const auto curAL1 = aL1_[aSlot * kA1SlotElems];
-            // Compute kh=0 (k = 0..1023 -> 8 sub-steps of kSub=128, strict single-slot L0A/L0B)
-            for (uint32_t ks = 0U; ks < 8U; ++ks) {
+            const auto curCL0 = cL0_[cSlot * kC0SlotStr];
+            // Compute kh=0 (k = 0..1023 -> 8 sub-steps of kSub=128 with static 2-slot L0A/L0B ping-pong)
+            for (uint32_t ks = 0U; ks < 8U; ks += 2U) {
+                WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
                 LoadA16x128(aL0_[0], curAL1, ks * 8U);
                 LoadB128xN_Ep2(bL0_[0], bL1_[0], ks * 8U, 1024U, kN1Sub);
-                SetFlag<HardEvent::MTE1_M>(4);
-                WaitFlag<HardEvent::MTE1_M>(4);
+                SetFlag<HardEvent::MTE1_M>(EV_L0_0);
+                WaitFlag<HardEvent::MTE1_M>(EV_L0_0);
+                MmadParams mp0; mp0.m = kMPad; mp0.n = kN1Sub; mp0.k = kKSub;
+                mp0.cmatrixInitVal = (ks == 0U); mp0.cmatrixSource = false;
+                Mmad(curCL0, aL0_[0], bL0_[0], mp0);
                 PipeBarrier<PIPE_M>();
-                MmadParams mp; mp.m = kMPad; mp.n = kN1Sub; mp.k = kKSub;
-                mp.cmatrixInitVal = (ks == 0U); mp.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[0], bL0_[0], mp);
+                SetFlag<HardEvent::M_MTE1>(EV_L0_0);
+
+                WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
+                LoadA16x128(aL0_[kA0SlotStr], curAL1, (ks + 1U) * 8U);
+                LoadB128xN_Ep2(bL0_[kB0SlotStr], bL1_[0], (ks + 1U) * 8U, 1024U, kN1Sub);
+                SetFlag<HardEvent::MTE1_M>(EV_L0_1);
+                WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
+                MmadParams mp1; mp1.m = kMPad; mp1.n = kN1Sub; mp1.k = kKSub;
+                mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
+                Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
                 PipeBarrier<PIPE_M>();
-                SetFlag<HardEvent::M_MTE1>(4);
-                WaitFlag<HardEvent::M_MTE1>(4);
-                PipeBarrier<PIPE_MTE1>();
+                SetFlag<HardEvent::M_MTE1>(EV_L0_1);
             }
             SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_0);
 
@@ -1424,20 +1591,29 @@ private:
             }
 
             WaitFlag<HardEvent::MTE2_MTE1>(EV_BL1_1);
-            // Compute kh=1 (k = 1024..2047 -> 8 sub-steps of kSub=128, strict single-slot L0A/L0B)
-            for (uint32_t ks = 0U; ks < 8U; ++ks) {
+            // Compute kh=1 (k = 1024..2047 -> 8 sub-steps of kSub=128 with static 2-slot L0A/L0B ping-pong)
+            for (uint32_t ks = 0U; ks < 8U; ks += 2U) {
+                WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
                 LoadA16x128(aL0_[0], curAL1, (8U + ks) * 8U);
                 LoadB128xN_Ep2(bL0_[0], bL1_[kBSlotElems], ks * 8U, 1024U, kN1Sub);
-                SetFlag<HardEvent::MTE1_M>(4);
-                WaitFlag<HardEvent::MTE1_M>(4);
+                SetFlag<HardEvent::MTE1_M>(EV_L0_0);
+                WaitFlag<HardEvent::MTE1_M>(EV_L0_0);
+                MmadParams mp0; mp0.m = kMPad; mp0.n = kN1Sub; mp0.k = kKSub;
+                mp0.cmatrixInitVal = false; mp0.cmatrixSource = false;
+                Mmad(curCL0, aL0_[0], bL0_[0], mp0);
                 PipeBarrier<PIPE_M>();
-                MmadParams mp; mp.m = kMPad; mp.n = kN1Sub; mp.k = kKSub;
-                mp.cmatrixInitVal = false; mp.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[0], bL0_[0], mp);
+                SetFlag<HardEvent::M_MTE1>(EV_L0_0);
+
+                WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
+                LoadA16x128(aL0_[kA0SlotStr], curAL1, (9U + ks) * 8U);
+                LoadB128xN_Ep2(bL0_[kB0SlotStr], bL1_[kBSlotElems], (ks + 1U) * 8U, 1024U, kN1Sub);
+                SetFlag<HardEvent::MTE1_M>(EV_L0_1);
+                WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
+                MmadParams mp1; mp1.m = kMPad; mp1.n = kN1Sub; mp1.k = kKSub;
+                mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
+                Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
                 PipeBarrier<PIPE_M>();
-                SetFlag<HardEvent::M_MTE1>(4);
-                WaitFlag<HardEvent::M_MTE1>(4);
-                PipeBarrier<PIPE_MTE1>();
+                SetFlag<HardEvent::M_MTE1>(EV_L0_1);
             }
             SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
             if (lastOfMt) SetFlag<HardEvent::MTE1_MTE2>(evA);
@@ -1448,16 +1624,15 @@ private:
             fp.nSize = kN1Sub; fp.mSize = static_cast<uint16_t>(mc);
             fp.srcStride = kMPad; fp.dstStride = kW13NEp2; fp.ndNum = 1U;
             Fixpipe(wsG1Gm_[static_cast<uint64_t>(off) * kW13NEp2 + ic * kN1Sub],
-                    cL0_[cSlot * kC0SlotStr], fp);
+                    curCL0, fp);
             SetFlag<HardEvent::FIX_M>(evC);
-            SetFlag<HardEvent::FIX_MTE1>(evC);
-            WaitFlag<HardEvent::FIX_MTE1>(evC);
             cSlot ^= 1U;
             if (!singleTokReuse && lastOfMt) aSlot ^= 1U;
         }
 
         WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        WaitFlag<HardEvent::M_MTE1>(EV_L0_0);     WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
         WaitFlag<HardEvent::FIX_M>(EV_CL0_0);     WaitFlag<HardEvent::FIX_M>(EV_CL0_1);
         PipeBarrier<PIPE_ALL>();
     }
@@ -1472,6 +1647,8 @@ private:
         const uint32_t rCnt   = base + (aivIdx_ < rem ? 1U : 0U);
         if (rCnt == 0U) return;
         constexpr uint32_t kBatchR = 2U; // 2 * 1024 floats = 8 KB fits uTmp0_
+        SetFlag<HardEvent::MTE3_V>(0); SetFlag<HardEvent::MTE3_V>(1);
+        uint32_t outSlot = 0U;
         for (uint32_t r0 = rStart; r0 < rStart + rCnt; r0 += kBatchR) {
             const uint32_t nr = (r0 + kBatchR <= rStart + rCnt) ? kBatchR : (rStart + rCnt - r0);
             DataCopy(uTmp0_, wsG1Gm_[static_cast<uint64_t>(r0) * kW13NEp2], nr * kW13NEp2);
@@ -1487,15 +1664,21 @@ private:
             Adds(uTmp0_, uTmp0_, 1.0f, nElems); PipeBarrier<PIPE_V>();
             Div(uAcc_, uAcc_, uTmp0_, nElems);  PipeBarrier<PIPE_V>();
             Mul(uAcc_, uAcc_, uTmp1_, nElems);  PipeBarrier<PIPE_V>();
-            Cast(uOutBf_, uAcc_, RoundMode::CAST_RINT, nElems);
-            SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
-            DataCopy(wsActGm_[static_cast<uint64_t>(r0) * kInterEp2], uOutBf_, nElems);
-            SetFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(0);
+            const int32_t evOut = static_cast<int32_t>(outSlot);
+            auto curOut = uOutBf_[outSlot * kH];
+            WaitFlag<HardEvent::MTE3_V>(evOut);
+            Cast(curOut, uAcc_, RoundMode::CAST_RINT, nElems);
+            SetFlag<HardEvent::V_MTE3>(evOut); WaitFlag<HardEvent::V_MTE3>(evOut);
+            DataCopy(wsActGm_[static_cast<uint64_t>(r0) * kInterEp2], curOut, nElems);
+            SetFlag<HardEvent::MTE3_V>(evOut);
             SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
+            outSlot ^= 1U;
         }
+        WaitFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(1);
+        PipeBarrier<PIPE_ALL>();
     }
 
-    // ===================== Stage 2 EP=2: w2 [128, 2048, 512] FRACTAL_NZ_NT =====================
+    // ===================== Stage 2 EP=2: w2 [128, 2048, 512] / [128, 512, 2048] =====================
     __aicore__ inline void RunStage2AicEp2()
     {
         constexpr uint32_t kN2Sub    = 128U;
@@ -1512,6 +1695,7 @@ private:
 
         SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); SetFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        SetFlag<HardEvent::M_MTE1>(EV_L0_0);     SetFlag<HardEvent::M_MTE1>(EV_L0_1);
         SetFlag<HardEvent::FIX_M>(EV_CL0_0);     SetFlag<HardEvent::FIX_M>(EV_CL0_1);
 
         {
@@ -1571,22 +1755,32 @@ private:
             const auto curAL1 = aL1_[aSlot * kA1S2Str];
             const auto curBL1 = bL1_[bSlot * kBSlotElems];
             const int32_t evC = (cSlot == 0U) ? EV_CL0_0 : EV_CL0_1;
+            const auto curCL0 = cL0_[cSlot * kC0SlotStr];
             WaitFlag<HardEvent::FIX_M>(evC);
 
-            // K = 512 -> 4 sub-steps of kSub=128 (strict single-slot L0A/L0B)
-            for (uint32_t ks = 0U; ks < 4U; ++ks) {
+            // K = 512 -> 4 sub-steps of kSub=128 with static 2-slot L0A/L0B ping-pong
+            for (uint32_t ks = 0U; ks < 4U; ks += 2U) {
+                WaitFlag<HardEvent::M_MTE1>(EV_L0_0);
                 LoadA16x128(aL0_[0], curAL1, ks * 8U);
                 LoadB128xN_Ep2(bL0_[0], curBL1, ks * 8U, kInterEp2, kN2Sub);
-                SetFlag<HardEvent::MTE1_M>(4);
-                WaitFlag<HardEvent::MTE1_M>(4);
+                SetFlag<HardEvent::MTE1_M>(EV_L0_0);
+                WaitFlag<HardEvent::MTE1_M>(EV_L0_0);
+                MmadParams mp0; mp0.m = kMPad; mp0.n = kN2Sub; mp0.k = kKSub;
+                mp0.cmatrixInitVal = (ks == 0U); mp0.cmatrixSource = false;
+                Mmad(curCL0, aL0_[0], bL0_[0], mp0);
                 PipeBarrier<PIPE_M>();
-                MmadParams mp; mp.m = kMPad; mp.n = kN2Sub; mp.k = kKSub;
-                mp.cmatrixInitVal = (ks == 0U); mp.cmatrixSource = false;
-                Mmad(cL0_[cSlot * kC0SlotStr], aL0_[0], bL0_[0], mp);
+                SetFlag<HardEvent::M_MTE1>(EV_L0_0);
+
+                WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
+                LoadA16x128(aL0_[kA0SlotStr], curAL1, (ks + 1U) * 8U);
+                LoadB128xN_Ep2(bL0_[kB0SlotStr], curBL1, (ks + 1U) * 8U, kInterEp2, kN2Sub);
+                SetFlag<HardEvent::MTE1_M>(EV_L0_1);
+                WaitFlag<HardEvent::MTE1_M>(EV_L0_1);
+                MmadParams mp1; mp1.m = kMPad; mp1.n = kN2Sub; mp1.k = kKSub;
+                mp1.cmatrixInitVal = false; mp1.cmatrixSource = false;
+                Mmad(curCL0, aL0_[kA0SlotStr], bL0_[kB0SlotStr], mp1);
                 PipeBarrier<PIPE_M>();
-                SetFlag<HardEvent::M_MTE1>(4);
-                WaitFlag<HardEvent::M_MTE1>(4);
-                PipeBarrier<PIPE_MTE1>();
+                SetFlag<HardEvent::M_MTE1>(EV_L0_1);
             }
             SetFlag<HardEvent::MTE1_MTE2>(evB);
             if (lastOfMt) SetFlag<HardEvent::MTE1_MTE2>(evA);
@@ -1597,16 +1791,15 @@ private:
             fp.nSize = kN2Sub; fp.mSize = static_cast<uint16_t>(mc);
             fp.srcStride = kMPad; fp.dstStride = kH; fp.ndNum = 1U;
             Fixpipe(wsG2Gm_[static_cast<uint64_t>(off) * kH + nb * kN2Sub],
-                    cL0_[cSlot * kC0SlotStr], fp);
+                    curCL0, fp);
             SetFlag<HardEvent::FIX_M>(evC);
-            SetFlag<HardEvent::FIX_MTE1>(evC);
-            WaitFlag<HardEvent::FIX_MTE1>(evC);
             cSlot ^= 1U;
             if (lastOfMt) aSlot ^= 1U;
         }
 
         WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_BL1_1);
         WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_0); WaitFlag<HardEvent::MTE1_MTE2>(EV_AL1_1);
+        WaitFlag<HardEvent::M_MTE1>(EV_L0_0);     WaitFlag<HardEvent::M_MTE1>(EV_L0_1);
         WaitFlag<HardEvent::FIX_M>(EV_CL0_0);     WaitFlag<HardEvent::FIX_M>(EV_CL0_1);
         PipeBarrier<PIPE_ALL>();
     }
@@ -1640,6 +1833,8 @@ private:
         }
         SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
 
+        SetFlag<HardEvent::MTE3_V>(0); SetFlag<HardEvent::MTE3_V>(1);
+        uint32_t outSlot = 0U;
         uint32_t cachedGateTok = 0xFFFFFFFFU;
         float cachedGScale = 1.0f;
 
@@ -1649,6 +1844,7 @@ private:
             const uint32_t hOff = (task % chunksH) * hLen;
 
             if (hasSharedGate_ && t != cachedGateTok) {
+                SetFlag<HardEvent::V_MTE2>(3); WaitFlag<HardEvent::V_MTE2>(3);
                 DataCopy(uBf0_, hidGm_[static_cast<uint64_t>(t) * kH], kH);
                 SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
                 Cast(uTmp0_, uBf0_, RoundMode::CAST_NONE, kH);
@@ -1682,6 +1878,7 @@ private:
                     DataCopy(uBf1_, shGm_[static_cast<uint64_t>(t) * kH + hOff], hLen);
                     SetFlag<HardEvent::MTE2_V>(2); WaitFlag<HardEvent::MTE2_V>(2);
                     Cast(uAcc_, uBf1_, RoundMode::CAST_NONE, hLen);
+                    SetFlag<HardEvent::V_MTE2>(2); WaitFlag<HardEvent::V_MTE2>(2);
                     PipeBarrier<PIPE_V>();
                     if (hasSharedGate_) {
                         Muls(uAcc_, uAcc_, cachedGScale, hLen);
@@ -1720,6 +1917,7 @@ private:
                 if (hasShared_) {
                     WaitFlag<HardEvent::MTE2_V>(2);
                     Cast(uTmp0_, uBf1_, RoundMode::CAST_NONE, hLen);
+                    SetFlag<HardEvent::V_MTE2>(2); WaitFlag<HardEvent::V_MTE2>(2);
                     PipeBarrier<PIPE_V>();
                     if (hasSharedGate_) Axpy(uAcc_, uTmp0_, cachedGScale, hLen);
                     else                Add(uAcc_, uAcc_, uTmp0_, hLen);
@@ -1727,12 +1925,17 @@ private:
                 }
             }
 
-            Cast(uOutBf_, uAcc_, RoundMode::CAST_RINT, hLen);
-            SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
-            DataCopy(outGm_[static_cast<uint64_t>(t) * kH + hOff], uOutBf_, hLen);
-            SetFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(0);
-            SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
+            const int32_t evOut = static_cast<int32_t>(outSlot);
+            auto curOut = uOutBf_[outSlot * kH];
+            WaitFlag<HardEvent::MTE3_V>(evOut);
+            Cast(curOut, uAcc_, RoundMode::CAST_RINT, hLen);
+            SetFlag<HardEvent::V_MTE3>(evOut); WaitFlag<HardEvent::V_MTE3>(evOut);
+            DataCopy(outGm_[static_cast<uint64_t>(t) * kH + hOff], curOut, hLen);
+            SetFlag<HardEvent::MTE3_V>(evOut);
+            outSlot ^= 1U;
         }
+        WaitFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(1);
+        PipeBarrier<PIPE_ALL>();
     }
 
     XllmFusedMoeDecodeTilingData td_;
@@ -1765,6 +1968,7 @@ extern "C" __global__ __aicore__ void xllm_fused_moe_decode(
     GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    PrefetchICache8();
     REGISTER_TILING_DEFAULT(XllmFusedMoeDecodeTilingData);
     GET_TILING_DATA(td, tiling);
     if (td.numTokens == 0U) return;

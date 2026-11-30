@@ -17,6 +17,7 @@ add_ops_tiling_keys(
 add_ops_compile_options(
     OP_NAME XllmFusedMoeDecode
     OPTIONS
+        --cce-auto-sync=off
         -Wno-deprecated-declarations
         -Wno-error
 )
