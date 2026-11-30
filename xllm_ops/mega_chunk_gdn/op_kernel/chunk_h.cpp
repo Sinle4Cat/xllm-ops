@@ -831,7 +831,9 @@ AICORE void chunk_h_kernel(
     __gm__ StateCacheT *final_state_cache,
     __gm__ int32_t *state_indices,
     int32_t state_index_stride,
-    int64_t state_cache_slots)
+    int64_t state_cache_slots,
+    __gm__ float *carry_in_fp32 = nullptr,
+    __gm__ float *carry_out_fp32 = nullptr)
 {
   // chunk_h advances the recurrent hidden state chunk by chunk:
   //   ws_i      = W_i @ S_i
@@ -1572,7 +1574,19 @@ AICORE void chunk_h_kernel(
     const int64_t ws_s_base = 2 * ws_field_span + ws_core_offset;
     const int64_t ws_kv_base = 3 * ws_field_span + ws_core_offset;
 
-    if (has_initial_state != 0) {
+    if (carry_in_fp32 != nullptr) {
+      const int64_t carry_offset = head * DD + vid * HalfC * D;
+      GmShape2D carry_shape(HalfC, D);
+      GmStride2D carry_stride(D);
+      GmTensor2D<float> carry_global(carry_in_fp32 + carry_offset,
+                                     carry_shape, carry_stride);
+      DynVecTile<float, HalfC, D> carry_load(HalfC, D);
+      TASSIGN(carry_load, S_UB);
+      TLOAD(carry_load, carry_global);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_NONE);
+    } else if (has_initial_state != 0) {
       if constexpr (LoadInitialStateCache) {
 #if defined(GDN_A5_VECTOR_KERNEL) && \
     !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
@@ -2040,7 +2054,7 @@ AICORE void chunk_h_kernel(
 
       wait_flag_dev(2);
 #ifndef MEGA_CHUNK_GDN_A5_GROUP_QK_SKIP_HO_READY
-      if (emit_precomputed_qs && vid == 0) {
+      if (emit_precomputed_qs && h_o_ready_handle != nullptr && vid == 0) {
         const int64_t ready_offset =
             (seq_idx * H + head) * H_O_READY_STRIDE;
         h_o_ready_gm.SetValue(ready_offset, static_cast<int32_t>(ci + 1));
@@ -2101,7 +2115,11 @@ AICORE void chunk_h_kernel(
 #else
       TCVT(kv_ub, s_ub_half, pto::RoundMode::CAST_NONE);
 #endif
+#if defined(GDN_A5_KERNEL)
       pipe_barrier(PIPE_ALL);
+#else
+      pipe_barrier(PIPE_V);
+#endif
       // Finish S_{i+1} = exp(g_last) * S_i + k_i_tilde^T @ v_i_new.
       // Torch-like:
       //   s_ub = s_ub + kv_ub
@@ -2152,7 +2170,16 @@ AICORE void chunk_h_kernel(
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
       int64_t fs_offset = (seq_idx * H + head) * DD;
-      if constexpr (StoreFinalStateCache) {
+      if (carry_out_fp32 != nullptr) {
+        const int64_t carry_offset = head * DD + vid * HalfC * D;
+        GmShape2D carry_shape(HalfC, D);
+        GmStride2D carry_stride(D);
+        GmTensor2D<float> carry_global(carry_out_fp32 + carry_offset,
+                                       carry_shape, carry_stride);
+        DynVecTile<float, HalfC, D> carry_store(HalfC, D);
+        TASSIGN(carry_store, S_UB);
+        TSTORE(carry_global, carry_store);
+      } else if constexpr (StoreFinalStateCache) {
         const int32_t state_index =
             state_indices[seq_idx] * state_index_stride;
         if (state_index >= 0 && state_index < state_cache_slots) {
