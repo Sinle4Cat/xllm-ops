@@ -580,14 +580,12 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
     AscendC::Duplicate(aLog, 0.0f, kVectorWidth);
     AscendC::Duplicate(dtBias, 0.0f, kVectorWidth);
     AscendC::PipeBarrier<PIPE_V>();
-#if defined(GDN_PREFILL_ARCH_A5)
     // For a full 64-head row CopyGmToUb does not enter its padding path, so
     // it does not emit the V->MTE2 dependency used by partial rows.  Order
-    // these loads after the initialization writes explicitly; otherwise the
-    // MTE2 load can race the Vector duplicate only at numHeads == 64.
+    // these loads after the initialization writes explicitly on all archs
+    // (A2/A3/A5); otherwise MTE2 can race Vector Duplicate at numHeads == 64.
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(7);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(7);
-#endif
     CopyGmToUb<float, kVectorWidth>(aLog[0], aLogGm[0], numHeads, 1, numHeads, 0.0f);
     CopyGmToUb<float, kVectorWidth>(dtBias[0], dtBiasGm[0], numHeads, 1, numHeads, 0.0f);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
@@ -612,6 +610,11 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
         const int32_t validRows = static_cast<int32_t>(
             (tileStart + kRowsPerTile < taskEnd) ? kRowsPerTile : taskEnd - tileStart);
         const uint32_t elements = static_cast<uint32_t>(validRows * kVectorWidth);
+        // When validRows == kRowsPerTile (16) and numHeads == kVectorWidth (64),
+        // CopyGmToUb skips its padding branch and emits no V->MTE2 fence. Order
+        // tile k+1's MTE2 loads strictly after prior PIPE_V consumers of aBf16/bBf16.
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(4);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(4);
         CopyGmToUb<bfloat16_t, kVectorWidth, kRowsPerTile>(
             aBf16[0], aGm[tileStart * numHeads], numHeads, validRows, numHeads, bfloat16_t(0.0f));
         CopyGmToUb<bfloat16_t, kVectorWidth, kRowsPerTile>(
