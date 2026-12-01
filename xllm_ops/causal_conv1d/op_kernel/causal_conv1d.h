@@ -381,8 +381,10 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasI
     if (hasInit) {
         for (int32_t i = 0; i < (width - 1); ++i) {
             const int32_t pos = stateTokenOffset + i;
+            const int64_t rSlotStride = (tilingData_->convReadSlotStride > 0)
+                ? tilingData_->convReadSlotStride : static_cast<int64_t>(stateLen) * dim;
             const int64_t stateOffset =
-                static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(pos) * dim + channelStart;
+                static_cast<int64_t>(cacheIdx) * rSlotStride + static_cast<int64_t>(pos) * dim + channelStart;
             DataCopy(ring[(ringStart + i) * MAX_BLOCK_DIM], convStatesGm[stateOffset], baseDim);
         }
         SetFlag<HardEvent::MTE2_V>(stateMte2ToVEvent_);
@@ -956,7 +958,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackState(int32_t cacheIdx, int
     const int32_t lastT = len - 1;
     LocalTensor<T> ring = inBuf.Get<T>();
     const int32_t lastSlot = SlotCurr(lastT);
-    const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * stateLen * dim + channelStart;
+    const int64_t wSlotStride = (tilingData_->convWriteSlotStride > 0)
+        ? tilingData_->convWriteSlotStride : static_cast<int64_t>(stateLen) * dim;
+    const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * wSlotStride + channelStart;
 
     for (int32_t pos = 0; pos < (width - 1); ++pos) {
         const int32_t tap = (width - 2) - pos;

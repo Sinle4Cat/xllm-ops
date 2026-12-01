@@ -7,6 +7,7 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 
 #include "mega_gdn_mtp_decode_opt_kernel.h"
+#include "mega_gdn_paged_decode_kernel.h"
 
 struct MegaGdnMtpDecodeTilingData {
   int64_t batch_size;
@@ -14,6 +15,10 @@ struct MegaGdnMtpDecodeTilingData {
   int64_t num_k_heads;
   int64_t num_v_heads;
   int64_t state_index_width;
+  int64_t conv_slot_stride;
+  int64_t ssm_slot_stride;
+  int64_t state_slots;
+  int64_t global_null;
 };
 
 extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
@@ -49,6 +54,8 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   KERNEL_TASK_TYPE(20214, KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(20200, KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(20210, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(30208, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(30200, KERNEL_TYPE_MIX_AIV_1_0);
   if ASCEND_IS_AIC {
     return;
   }
@@ -84,6 +91,33 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   auto* pSSO_f16 = reinterpret_cast<__gm__ half*>(ssmStateOut);
   auto* pSS_bf16 = reinterpret_cast<__gm__ bfloat16_t*>(ssmState);
   auto* pSSO_bf16= reinterpret_cast<__gm__ bfloat16_t*>(ssmStateOut);
+
+  // Paged discrete-SSM fast paths (vLLM-Ascend 0.30.0)
+  if (TILING_KEY_IS(30108)) {
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 8>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
+        pCSO, pSSO_f32, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(30100)) {
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 0>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
+        pCSO, pSSO_f32, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(30208)) {
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 8>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
+        pCO, pCSO, pSSO_f32, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(30200)) {
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 0>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
+        pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  }
 
   // FP32 ssm_state (0..214)
   if (TILING_KEY_IS(104)) {

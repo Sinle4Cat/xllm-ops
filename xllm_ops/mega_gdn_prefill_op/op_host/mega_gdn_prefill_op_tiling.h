@@ -24,6 +24,9 @@ TILING_DATA_FIELD_DEF(uint32_t, ssm_state_slots);
 TILING_DATA_FIELD_DEF(uint32_t, checkpoint_stride);
 TILING_DATA_FIELD_DEF(int64_t, total_tokens);
 TILING_DATA_FIELD_DEF(uint64_t, ffts_addr);
+TILING_DATA_FIELD_DEF(int64_t, conv_slot_stride);
+TILING_DATA_FIELD_DEF(int64_t, ssm_slot_stride);
+TILING_DATA_FIELD_DEF(uint32_t, global_null);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(MegaGdnPrefillOp,

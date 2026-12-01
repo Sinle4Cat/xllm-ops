@@ -297,22 +297,45 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (conv_state_storage == nullptr || ssm_cache_storage == nullptr) {
     return ge::GRAPH_FAILED;
   }
+  const auto* attrs_pre = context->GetAttrs();
+  const int64_t conv_slot_stride_attr = (attrs_pre && attrs_pre->GetAttrPointer<int64_t>(2)) ? *attrs_pre->GetAttrPointer<int64_t>(2) : 0;
+  const int64_t ssm_slot_stride_attr  = (attrs_pre && attrs_pre->GetAttrPointer<int64_t>(3)) ? *attrs_pre->GetAttrPointer<int64_t>(3) : 0;
+  const int64_t conv_slots_attr       = (attrs_pre && attrs_pre->GetAttrPointer<int64_t>(4)) ? *attrs_pre->GetAttrPointer<int64_t>(4) : 0;
+  const int64_t conv_len_attr         = (attrs_pre && attrs_pre->GetAttrPointer<int64_t>(5)) ? *attrs_pre->GetAttrPointer<int64_t>(5) : 0;
+  const int64_t ssm_slots_attr        = (attrs_pre && attrs_pre->GetAttrPointer<int64_t>(6)) ? *attrs_pre->GetAttrPointer<int64_t>(6) : 0;
+  const bool global_null_attr         = (attrs_pre && attrs_pre->GetAttrPointer<bool>(7)) ? *attrs_pre->GetAttrPointer<bool>(7) : false;
+  const bool paged_bank = (conv_slot_stride_attr > 0 || ssm_slot_stride_attr > 0);
   const auto& conv_state = conv_state_storage->GetOriginShape();
   const auto& ssm_cache = ssm_cache_storage->GetOriginShape();
-  if (conv_state.GetDimNum() != 3 || conv_state.GetDim(0) <= 0 ||
-      conv_state.GetDim(0) > std::numeric_limits<int32_t>::max() ||
-      conv_state.GetDim(1) < 3 ||
-      conv_state.GetDim(1) > std::numeric_limits<uint32_t>::max() ||
-      conv_state.GetDim(2) != conv_dim64 || ssm_cache.GetDimNum() != 4 ||
-      ssm_cache.GetDim(0) <= 0 ||
-      ssm_cache.GetDim(0) > std::numeric_limits<int32_t>::max()) {
-    return ge::GRAPH_FAILED;
+  int64_t conv_slots64 = 0, conv_len64 = 0, ssm_slots64 = 0;
+  if (paged_bank) {
+    conv_slots64 = conv_slots_attr;
+    conv_len64   = conv_len_attr;
+    ssm_slots64  = ssm_slots_attr;
+    if (conv_state.GetDimNum() != 1 || ssm_cache.GetDimNum() != 1 ||
+        conv_slots64 <= 0 || conv_len64 < 3 || ssm_slots64 <= 0 ||
+        conv_slot_stride_attr < conv_len64 * conv_dim64 ||
+        ssm_slot_stride_attr < heads64 * static_cast<int64_t>(kHeadDim * kHeadDim) ||
+        conv_state.GetDim(0) < (conv_slots64 - 1) * conv_slot_stride_attr + conv_len64 * conv_dim64 ||
+        ssm_cache.GetDim(0) < (ssm_slots64 - 1) * ssm_slot_stride_attr + heads64 * static_cast<int64_t>(kHeadDim * kHeadDim)) {
+      return ge::GRAPH_FAILED;
+    }
+  } else {
+    if (conv_state.GetDimNum() != 3 || conv_state.GetDim(0) <= 0 ||
+        conv_state.GetDim(0) > std::numeric_limits<int32_t>::max() ||
+        conv_state.GetDim(1) < 3 ||
+        conv_state.GetDim(1) > std::numeric_limits<uint32_t>::max() ||
+        conv_state.GetDim(2) != conv_dim64 || ssm_cache.GetDimNum() != 4 ||
+        ssm_cache.GetDim(0) <= 0 ||
+        ssm_cache.GetDim(0) > std::numeric_limits<int32_t>::max()) {
+      return ge::GRAPH_FAILED;
+    }
+    conv_slots64 = conv_state.GetDim(0);
+    conv_len64   = conv_state.GetDim(1);
+    ssm_slots64  = ssm_cache.GetDim(0);
   }
-  const int64_t checkpoint_stride64 = conv_state.GetDim(1) - 2;
-  const int64_t expected_conv_state_len = checkpoint_stride64 + 2;
-  if (checkpoint_stride64 <= 0 ||
-      checkpoint_stride64 > std::numeric_limits<uint32_t>::max() ||
-      conv_state.GetDim(1) != expected_conv_state_len) {
+  const int64_t checkpoint_stride64 = conv_len64 - 2;
+  if (checkpoint_stride64 <= 0 || checkpoint_stride64 > std::numeric_limits<uint32_t>::max()) {
     return ge::GRAPH_FAILED;
   }
   if (!HasShape(context->GetInputShape(A_INDEX), {tokens64, heads64}) ||
@@ -329,11 +352,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
                 {batch_size64}) ||
       !HasShape(context->GetInputShape(SSM_STATE_WRITE_INDICES_INDEX),
                 {batch_size64}) ||
-      !HasShape(ssm_cache_storage,
+      (!paged_bank && !HasShape(ssm_cache_storage,
                 {-1,
                  heads64,
                  static_cast<int64_t>(kHeadDim),
-                 static_cast<int64_t>(kHeadDim)}) ||
+                 static_cast<int64_t>(kHeadDim)})) ||
       !HasShape(context->GetInputShape(MASK_LOWER_INDEX),
                 {static_cast<int64_t>(kChunkSize),
                  static_cast<int64_t>(kChunkSize)}) ||
@@ -386,12 +409,15 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   tiling.set_base_dim(base_dim);
   tiling.set_base_dim_count(base_dim_count);
   tiling.set_conv_dim(conv_dim);
-  tiling.set_conv_state_slots(static_cast<uint32_t>(conv_state.GetDim(0)));
-  tiling.set_conv_state_len(static_cast<uint32_t>(conv_state.GetDim(1)));
-  tiling.set_ssm_state_slots(static_cast<uint32_t>(ssm_cache.GetDim(0)));
+  tiling.set_conv_state_slots(static_cast<uint32_t>(conv_slots64));
+  tiling.set_conv_state_len(static_cast<uint32_t>(conv_len64));
+  tiling.set_ssm_state_slots(static_cast<uint32_t>(ssm_slots64));
   tiling.set_checkpoint_stride(static_cast<uint32_t>(checkpoint_stride64));
   tiling.set_total_tokens(tokens);
   tiling.set_ffts_addr(ffts_addr);
+  tiling.set_conv_slot_stride(conv_slot_stride_attr);
+  tiling.set_ssm_slot_stride(ssm_slot_stride_attr);
+  tiling.set_global_null(global_null_attr ? 1u : 0u);
 
   const auto* ssm_cache_desc = context->GetInputDesc(SSM_CACHE_INDEX);
   if (ssm_cache_desc == nullptr) {
@@ -428,7 +454,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
                              tokens,
                              heads,
                              conv_dim,
-                             static_cast<uint32_t>(conv_state.GetDim(1)));
+                             static_cast<uint32_t>(conv_len64));
   workspace_sizes[0] = user_workspace_bytes + platform.GetLibApiWorkSpaceSize();
   return ge::GRAPH_SUCCESS;
 }

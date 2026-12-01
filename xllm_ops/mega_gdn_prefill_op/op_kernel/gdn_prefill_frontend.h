@@ -45,6 +45,8 @@ struct GdnPrefillFrontendTilingData {
     uint32_t conv_dim;
     uint32_t conv_state_slots;
     int64_t total_tokens;
+    int64_t conv_slot_stride;
+    uint32_t global_null;
 };
 
 #ifdef __CCE_AICORE__
@@ -157,11 +159,15 @@ public:
         const int32_t width = static_cast<int32_t>(this->tilingData_->width);
         const int32_t dim = static_cast<int32_t>(this->tilingData_->dim);
         auto tmp = this->inBuf.template Get<T>();
+        const int64_t rSlotStride = (this->tilingData_->convReadSlotStride > 0)
+            ? this->tilingData_->convReadSlotStride : static_cast<int64_t>(stateLen) * dim;
+        const int64_t wSlotStride = (this->tilingData_->convWriteSlotStride > 0)
+            ? this->tilingData_->convWriteSlotStride : static_cast<int64_t>(stateLen) * dim;
         for (int32_t pos = width - 1; pos < stateLen; ++pos) {
             const int64_t srcOffset =
-                (static_cast<int64_t>(readCacheIndex) * stateLen + pos) * dim + channelStart;
+                static_cast<int64_t>(readCacheIndex) * rSlotStride + static_cast<int64_t>(pos) * dim + channelStart;
             const int64_t dstOffset =
-                (static_cast<int64_t>(writeCacheIndex) * stateLen + pos) * dim + channelStart;
+                static_cast<int64_t>(writeCacheIndex) * wSlotStride + static_cast<int64_t>(pos) * dim + channelStart;
             AscendC::DataCopy(tmp, this->convStatesGm[srcOffset], baseDim);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(
                 this->stateShiftMte2ToMte3Event_);
@@ -192,9 +198,12 @@ public:
             static_cast<int32_t>(this->tilingData_->packedQDim),
             static_cast<int32_t>(this->tilingData_->packedKDim),
             static_cast<int32_t>(this->tilingData_->packedVDim));
-        if (task.valid) {
+        const int32_t minValid = globalNull_ ? 1 : 0;
+        if (task.valid && writeCacheIndex >= minValid && writeCacheIndex < static_cast<int32_t>(this->tilingData_->numCacheLines)) {
+            const bool hasInit = (readCacheIndex >= minValid && readCacheIndex < static_cast<int32_t>(this->tilingData_->numCacheLines));
+            const int32_t effReadIdx = (separateSource && hasInit) ? 0 : readCacheIndex;
             this->ProcessFnChunk(
-                processReadCacheIndex, writeCacheIndex, readCacheIndex >= 0, 0,
+                effReadIdx, writeCacheIndex, hasInit, 0,
                 tokenCount, task.tokenStart, task.tokenEnd - task.tokenStart,
                 task.channelStart, task.baseDimSize,
                 static_cast<int32_t>(this->tilingData_->dim));
@@ -204,8 +213,8 @@ public:
                     static_cast<int32_t>(this->tilingData_->width) - 1,
                     task.channelStart, task.baseDimSize);
             }
-            if (task.tokenTileId == 0) {
-                CopyCheckpointTail(processReadCacheIndex, writeCacheIndex,
+            if (task.tokenTileId == 0 && hasInit && readCacheIndex != writeCacheIndex) {
+                CopyCheckpointTail(effReadIdx, writeCacheIndex,
                                    task.channelStart, task.baseDimSize,
                                    separateSource);
                 if (readCacheIndex >= 0 &&
@@ -270,17 +279,19 @@ public:
                 const int32_t tileLen = tileEnd - cursor;
                 const int32_t readCacheIndex = readStateIndices[seq];
                 const int32_t writeCacheIndex = writeStateIndices[seq];
+                const int32_t minValid = globalNull_ ? 1 : 0;
                 if (tileLen > 0 && readCacheIndex <
                                        static_cast<int32_t>(this->tilingData_->numCacheLines) &&
-                    writeCacheIndex >= 0 && writeCacheIndex <
+                    writeCacheIndex >= minValid && writeCacheIndex <
                                                 static_cast<int32_t>(this->tilingData_->numCacheLines)) {
+                    const bool hasInit = (readCacheIndex >= minValid);
                     const int32_t processReadCacheIndex =
-                        useCompactSnapshot && readCacheIndex >= 0
+                        useCompactSnapshot && hasInit
                             ? seq
                             : readCacheIndex;
                     this->ProcessFnChunk(
                         processReadCacheIndex, writeCacheIndex,
-                        readCacheIndex >= 0,
+                        hasInit,
                         seqStart, seqEnd - seqStart, cursor, tileLen,
                         task.channelStart, task.baseDimSize,
                         static_cast<int32_t>(this->tilingData_->dim));
@@ -290,7 +301,7 @@ public:
                             static_cast<int32_t>(this->tilingData_->width) - 1,
                             task.channelStart, task.baseDimSize);
                     }
-                    if (cursor == seqStart) {
+                    if (cursor == seqStart && hasInit && readCacheIndex != writeCacheIndex) {
                         CopyCheckpointTail(processReadCacheIndex,
                                            writeCacheIndex,
                                            task.channelStart,
@@ -325,9 +336,10 @@ public:
         if (batch <= 1) {
             return false;
         }
+        const int32_t minValid = globalNull_ ? 1 : 0;
         for (int32_t readSeq = 0; readSeq < batch; ++readSeq) {
             const int32_t readCacheIndex = readStateIndices[readSeq];
-            if (readCacheIndex < 0) {
+            if (readCacheIndex < minValid) {
                 continue;
             }
             for (int32_t writeSeq = 0; writeSeq < batch; ++writeSeq) {
@@ -366,14 +378,17 @@ public:
         auto tmp = this->inBuf.template Get<T>();
         AscendC::GlobalTensor<T> snapshotGm;
         snapshotGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(compactSnapshot));
+        const int32_t minValid = globalNull_ ? 1 : 0;
+        const int64_t rSlotStride = (this->tilingData_->convReadSlotStride > 0)
+            ? this->tilingData_->convReadSlotStride : static_cast<int64_t>(stateLen) * dim;
         for (int32_t seq = 0; seq < batch; ++seq) {
             const int32_t readCacheIndex = readStateIndices[seq];
-            if (readCacheIndex < 0 || readCacheIndex >= numCacheLines) {
+            if (readCacheIndex < minValid || readCacheIndex >= numCacheLines) {
                 continue;
             }
             for (int32_t pos = 0; pos < stateLen; ++pos) {
                 const int64_t srcOffset =
-                    (static_cast<int64_t>(readCacheIndex) * stateLen + pos) * dim +
+                    static_cast<int64_t>(readCacheIndex) * rSlotStride + static_cast<int64_t>(pos) * dim +
                     task.channelStart;
                 const int64_t dstOffset =
                     (static_cast<int64_t>(seq) * stateLen + pos) * dim +
@@ -394,14 +409,18 @@ public:
         }
     }
 
-    __aicore__ inline void UseCompactSnapshot(GM_ADDR compactSnapshot)
+    __aicore__ inline void SetGlobalNull(bool gn) { globalNull_ = gn; }
+
+    __aicore__ inline void UseCompactSnapshot(GM_ADDR compactSnapshot, CausalConv1dTilingData *mutableTiling)
     {
         this->convStatesGm.SetGlobalBuffer(
             reinterpret_cast<__gm__ T *>(compactSnapshot));
+        mutableTiling->convReadSlotStride = 0;
     }
 
 private:
     __gm__ T *convStateOutRaw_ = nullptr;
+    bool globalNull_ = false;
 };
 
 __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
@@ -438,17 +457,21 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
     tiling.tokenBlockSize = frontendTiling.token_block_size;
     tiling.tokenBlockCnt = frontendTiling.token_block_count;
     tiling.hasExplicitTokenSeqRanges = 0;
+    tiling.convReadSlotStride = frontendTiling.conv_slot_stride;
+    tiling.convWriteSlotStride = frontendTiling.conv_slot_stride;
 
     PrefillConv<bfloat16_t, CAUSAL_CONV1D_TPL_WIDTH_4,
                 CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD> op;
+    op.SetGlobalNull(frontendTiling.global_null != 0);
     op.Init(mixedQkv, convWeight, convStateIn, convStateOut, packedQkv, &tiling);
     auto readIndices = reinterpret_cast<__gm__ int32_t *>(readStateIndices);
     auto writeIndices = reinterpret_cast<__gm__ int32_t *>(writeStateIndices);
     if (batchSize == 1) {
         const int32_t readCacheIndex = readIndices[0];
         const int32_t writeCacheIndex = writeIndices[0];
+        const int32_t minValid = (frontendTiling.global_null != 0) ? 1 : 0;
         const bool useCompactSnapshot =
-            compactConvStateSnapshot != nullptr && readCacheIndex >= 0 &&
+            compactConvStateSnapshot != nullptr && readCacheIndex >= minValid &&
             readCacheIndex < static_cast<int32_t>(
                                  frontendTiling.conv_state_slots) &&
             readCacheIndex == writeCacheIndex;
@@ -465,7 +488,7 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
 #endif
             AscendC::SyncAll();
 #endif
-            op.UseCompactSnapshot(compactConvStateSnapshot);
+            op.UseCompactSnapshot(compactConvStateSnapshot, &tiling);
         }
         op.ProcessSingle(readCacheIndex, writeCacheIndex,
                          useCompactSnapshot);
@@ -486,7 +509,7 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
 #endif
             AscendC::SyncAll();
 #endif
-            op.UseCompactSnapshot(compactConvStateSnapshot);
+            op.UseCompactSnapshot(compactConvStateSnapshot, &tiling);
         }
         op.Process(readIndices, writeIndices,
                    reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
@@ -661,7 +684,6 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
             validRows, numHeads);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(3);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3);
-        AscendC::PipeBarrier<PIPE_ALL>();
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     pipe.Destroy();

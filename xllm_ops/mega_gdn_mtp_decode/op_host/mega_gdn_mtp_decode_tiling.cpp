@@ -33,6 +33,16 @@ constexpr uint64_t kKeyBalS4Fla       = 204;
 constexpr uint64_t kKeyBalS4NonFla    = 214;
 constexpr uint64_t kKeyBalDynFla      = 200;
 constexpr uint64_t kKeyBalDynNonFla   = 210;
+constexpr uint64_t kKeyPagedFusedQ8Fla   = 30108;
+constexpr uint64_t kKeyPagedFusedDynFla  = 30100;
+constexpr uint64_t kKeyPagedBalQ8Fla     = 30208;
+constexpr uint64_t kKeyPagedBalDynFla    = 30200;
+constexpr size_t kConvSlotStrideAttr = 1;
+constexpr size_t kSsmSlotStrideAttr  = 2;
+constexpr size_t kGlobalNullAttr     = 3;
+constexpr size_t kPagedSsmModeAttr   = 4;
+constexpr size_t kQueryCapAttr       = 5;
+constexpr size_t kStateSlotsAttr     = 6;
 
 enum InputIndex : size_t {
   kQkv = 0,
@@ -167,6 +177,101 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     return gdn_a5_backend::optiling::MegaGdnMtpDecodeTiling(context);
   }
 
+  const auto* attrs_early = context->GetAttrs();
+  const bool* paged_ptr = (attrs_early == nullptr) ? nullptr : attrs_early->GetAttrPointer<bool>(kPagedSsmModeAttr);
+  const bool paged_mode = (paged_ptr != nullptr && *paged_ptr);
+  if (paged_mode) {
+    const auto* conv_stride_ptr = attrs_early->GetAttrPointer<int64_t>(kConvSlotStrideAttr);
+    const auto* ssm_stride_ptr  = attrs_early->GetAttrPointer<int64_t>(kSsmSlotStrideAttr);
+    const auto* global_null_ptr = attrs_early->GetAttrPointer<bool>(kGlobalNullAttr);
+    const auto* query_cap_ptr   = attrs_early->GetAttrPointer<int64_t>(kQueryCapAttr);
+    const auto* state_slots_ptr = attrs_early->GetAttrPointer<int64_t>(kStateSlotsAttr);
+    const auto* fla_p           = attrs_early->GetAttrPointer<bool>(kFlaSsmStateLayoutAttr);
+    if (!conv_stride_ptr || !ssm_stride_ptr || !global_null_ptr || !query_cap_ptr || !state_slots_ptr || !fla_p || !(*fla_p)) {
+      return ge::GRAPH_FAILED;
+    }
+    const gert::Shape& qkv = context->GetInputShape(kQkv)->GetStorageShape();
+    const gert::Shape& z   = context->GetInputShape(kZ)->GetStorageShape();
+    const gert::Shape& b   = context->GetInputShape(kB)->GetStorageShape();
+    const gert::Shape& a   = context->GetInputShape(kA)->GetStorageShape();
+    const gert::Shape& cw  = context->GetInputShape(kConvWeight)->GetStorageShape();
+    const gert::Shape& cs  = context->GetInputShape(kConvState)->GetStorageShape();
+    const gert::Shape& ss  = context->GetInputShape(kSsmState)->GetStorageShape();
+    const gert::Shape& pg  = context->GetInputShape(kReadStateIndices)->GetStorageShape();
+    const gert::Shape& st  = context->GetInputShape(kWriteStateIndices)->GetStorageShape();
+    const gert::Shape& ac  = context->GetInputShape(kNumAcceptedTokens)->GetStorageShape();
+    const gert::Shape& nw  = context->GetInputShape(kNormWeight)->GetStorageShape();
+    if (qkv.GetDimNum() != 2 || z.GetDimNum() != 3 || b.GetDimNum() != 2 || a.GetDimNum() != 2 ||
+        cw.GetDimNum() != 2 || cs.GetDimNum() != 1 || ss.GetDimNum() != 1 ||
+        pg.GetDimNum() != 2 || st.GetDimNum() != 1 || ac.GetDimNum() != 1 || nw.GetDimNum() != 1) {
+      return ge::GRAPH_FAILED;
+    }
+    const int64_t max_tokens = qkv.GetDim(0);
+    const int64_t conv_dim   = qkv.GetDim(1);
+    const int64_t nv         = z.GetDim(1);
+    const int64_t qk_width   = conv_dim - nv * kHeadDim;
+    const int64_t nk         = qk_width / (2 * kHeadDim);
+    const int64_t batch_sz   = pg.GetDim(0);
+    const int64_t q_cap      = pg.GetDim(1);
+    const int64_t st_slots   = *state_slots_ptr;
+    const int64_t cs_stride  = *conv_stride_ptr;
+    const int64_t ss_stride  = *ssm_stride_ptr;
+    if (max_tokens < 1 || batch_sz < 1 || batch_sz > 64 || q_cap < 1 || q_cap > kMaxSequenceLength ||
+        q_cap != *query_cap_ptr || st_slots < 1 ||
+        conv_dim <= 0 || conv_dim % kHeadDim != 0 || qk_width <= 0 || qk_width % (2 * kHeadDim) != 0 ||
+        !IsSupportedHeadGeometry(nk, nv) ||
+        !HasShape(z, {max_tokens, nv, kHeadDim}) || !HasShape(b, {max_tokens, nv}) || !HasShape(a, {max_tokens, nv}) ||
+        !HasShape(cw, {4, conv_dim}) || !HasShape(st, {batch_sz + 1}) || !HasShape(ac, {batch_sz}) ||
+        !HasShape(nw, {kHeadDim}) ||
+        cs_stride < (q_cap + 2) * conv_dim || ss_stride < nv * kHeadDim * kHeadDim ||
+        cs.GetDim(0) < (st_slots - 1) * cs_stride + (q_cap + 2) * conv_dim ||
+        ss.GetDim(0) < (st_slots - 1) * ss_stride + nv * kHeadDim * kHeadDim) {
+      return ge::GRAPH_FAILED;
+    }
+    if (context->GetInputDesc(kSsmState)->GetDataType() != ge::DT_FLOAT) {
+      return ge::GRAPH_FAILED;
+    }
+    auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    const uint32_t aiv_cores   = platform.GetCoreNumAiv();
+    const uint32_t qk_groups   = static_cast<uint32_t>(batch_sz * nk);
+    const uint32_t total_heads = static_cast<uint32_t>(batch_sz * nv);
+    const uint32_t ratio       = static_cast<uint32_t>(nv / nk);
+    const uint32_t grp_cap     = std::min(qk_groups, aiv_cores);
+    const uint32_t max_grps    = (qk_groups + grp_cap - 1) / grp_cap;
+    const uint32_t grp_blocks  = (qk_groups % max_grps == 0) ? (qk_groups / max_grps) : grp_cap;
+    const uint32_t max_h_grp   = max_grps * ratio;
+    const uint32_t bal_blocks  = std::min(total_heads, aiv_cores);
+    const uint32_t max_h_bal   = (total_heads + bal_blocks - 1) / bal_blocks;
+    const bool can_fused_ub    = (q_cap * 1024 + ratio * q_cap * 256 <= 23680);
+    const bool use_balanced    = (!can_fused_ub) || (q_cap >= 2 && max_h_bal < max_h_grp);
+    uint64_t tkey = 0;
+    uint32_t bdim = 0;
+    if (use_balanced) {
+      tkey = (q_cap == 8) ? kKeyPagedBalQ8Fla : kKeyPagedBalDynFla;
+      bdim = bal_blocks;
+    } else {
+      tkey = (q_cap == 8) ? kKeyPagedFusedQ8Fla : kKeyPagedFusedDynFla;
+      bdim = grp_blocks;
+    }
+    MegaGdnMtpDecodeTilingData tiling;
+    tiling.set_batch_size(batch_sz);
+    tiling.set_sequence_length(q_cap);
+    tiling.set_num_k_heads(nk);
+    tiling.set_num_v_heads(nv);
+    tiling.set_state_index_width(q_cap);
+    tiling.set_conv_slot_stride(cs_stride);
+    tiling.set_ssm_slot_stride(ss_stride);
+    tiling.set_state_slots(st_slots);
+    tiling.set_global_null(*global_null_ptr ? 1 : 0);
+    tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
+    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+    context->SetTilingKey(tkey);
+    context->SetBlockDim(bdim);
+    size_t* ws = context->GetWorkspaceSizes(1);
+    ws[0] = platform.GetLibApiWorkSpaceSize();
+    return ge::GRAPH_SUCCESS;
+  }
+
   ShapeInfo info;
   if (GetShapeInfo(context, info) != ge::GRAPH_SUCCESS) {
     return ge::GRAPH_FAILED;
@@ -248,6 +353,10 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   tiling.set_sequence_length(info.sequence_length);
   tiling.set_num_k_heads(info.num_k_heads);
   tiling.set_num_v_heads(info.num_v_heads);
+  tiling.set_conv_slot_stride(0);
+  tiling.set_ssm_slot_stride(0);
+  tiling.set_state_slots(0);
+  tiling.set_global_null(0);
   tiling.set_state_index_width(info.state_index_width);
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                       context->GetRawTilingData()->GetCapacity());

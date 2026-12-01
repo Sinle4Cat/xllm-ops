@@ -145,7 +145,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRingSeqSplit(int32_t cacheIdx, b
     LocalTensor<T> ring = inBuf.Get<T>();
     bool hasGmHistoryCopy = false;
     bool hasVectorInit = false;
-    const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * stateLen * dim + channelStart;
+    const int64_t rSlotStride = (tilingData_->convReadSlotStride > 0)
+        ? tilingData_->convReadSlotStride : static_cast<int64_t>(stateLen) * dim;
+    const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * rSlotStride + channelStart;
     int64_t xHistoryOffset = static_cast<int64_t>(historyStartTok) * dim + channelStart;
 
     for (int32_t i = 0; i < ringStart; ++i) {

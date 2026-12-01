@@ -29,6 +29,12 @@ class MegaGdnMtpDecode : public OpDef {
     this->Input("numAcceptedTokens").ParamType(REQUIRED).DataType(int32Types).FormatList(ndFormats).AutoContiguous();
     this->Input("normWeight").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
     this->Attr("flaSsmStateLayout").AttrType(OPTIONAL).Bool(true);
+    this->Attr("convSlotStride").AttrType(OPTIONAL).Int(0);
+    this->Attr("ssmSlotStride").AttrType(OPTIONAL).Int(0);
+    this->Attr("globalNull").AttrType(OPTIONAL).Bool(false);
+    this->Attr("pagedSsmMode").AttrType(OPTIONAL).Bool(false);
+    this->Attr("queryCap").AttrType(OPTIONAL).Int(0);
+    this->Attr("stateSlots").AttrType(OPTIONAL).Int(0);
 
     this->Output("convOut").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
     this->Output("convStateOut").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
@@ -38,7 +44,7 @@ class MegaGdnMtpDecode : public OpDef {
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)
         .DynamicFormatFlag(false)
-        .DynamicRankSupportFlag(false)
+        .DynamicRankSupportFlag(true)
         .DynamicShapeSupportFlag(true)
         .NeedCheckSupportFlag(false)
         .PrecisionReduceFlag(false)

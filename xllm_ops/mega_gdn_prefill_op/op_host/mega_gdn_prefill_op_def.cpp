@@ -39,9 +39,22 @@ public:
         this->Output("ssm_cache_out").ParamType(REQUIRED).DataType(state).Format(nd);
         this->Attr("ffts_addr").AttrType(REQUIRED).Int();
         this->Attr("num_matrices").AttrType(REQUIRED).Int();
+        this->Attr("conv_slot_stride").AttrType(OPTIONAL).Int(0);
+        this->Attr("ssm_slot_stride").AttrType(OPTIONAL).Int(0);
+        this->Attr("conv_state_slots").AttrType(OPTIONAL).Int(0);
+        this->Attr("conv_state_len").AttrType(OPTIONAL).Int(0);
+        this->Attr("ssm_state_slots").AttrType(OPTIONAL).Int(0);
+        this->Attr("global_null").AttrType(OPTIONAL).Bool(false);
 
-        this->AICore().AddConfig("ascend910b");
-        this->AICore().AddConfig("ascend910_93");
+        OpAICoreConfig cfg;
+        cfg.DynamicCompileStaticFlag(true)
+            .DynamicFormatFlag(false)
+            .DynamicRankSupportFlag(true)
+            .DynamicShapeSupportFlag(true)
+            .NeedCheckSupportFlag(false)
+            .PrecisionReduceFlag(false);
+        this->AICore().AddConfig("ascend910b", cfg);
+        this->AICore().AddConfig("ascend910_93", cfg);
         this->AICore().AddConfig("ascend950");
     }
 };

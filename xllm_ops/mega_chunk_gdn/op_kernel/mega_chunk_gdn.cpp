@@ -763,7 +763,9 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                                     GM_ADDR initial_state_indices_ptr,
                                     int64_t state_cache_slots,
                                     __gm__ float *carry_in_fp32 = nullptr,
-                                    __gm__ float *carry_out_fp32 = nullptr)
+                                    __gm__ float *carry_out_fp32 = nullptr,
+                                    int64_t ssm_slot_stride = 0,
+                                    uint32_t global_null = 0)
 {
     constexpr int32_t D = GDN_D;
     constexpr int32_t C = GDN_C;
@@ -1122,7 +1124,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
         reinterpret_cast<__gm__ StateCacheT *>(final_state_cache_ptr),
         reinterpret_cast<__gm__ int32_t *>(state_indices_ptr),
         state_index_stride, state_cache_slots,
-        carry_in_fp32, carry_out_fp32);
+        carry_in_fp32, carry_out_fp32, ssm_slot_stride, global_null);
 
     if (use_h_o_pipeline && EnableHoOverlap) {
 #if defined(GDN_A5_KERNEL) && \

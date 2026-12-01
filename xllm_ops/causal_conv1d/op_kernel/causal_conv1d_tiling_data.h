@@ -85,5 +85,7 @@ struct CausalConv1dTilingData {
     int64_t explicitTokenSeqRangeCount;
     int64_t tokenTileStartSeq[128];
     int64_t tokenTileEndSeq[128];
+    int64_t convReadSlotStride;
+    int64_t convWriteSlotStride;
 };
 #endif // CAUSAL_CONV1D_TILING_DATA_H_

@@ -25,6 +25,9 @@ struct MegaGdnPrefillOpKernelTilingData {
     uint32_t checkpoint_stride;
     int64_t total_tokens;
     uint64_t ffts_addr;
+    int64_t conv_slot_stride;
+    int64_t ssm_slot_stride;
+    uint32_t global_null;
 };
 
 #define GDN_PREFILL_COMPUTE_DTYPE half
@@ -378,7 +381,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
 #if defined(GDN_PREFILL_ARCH_A5)
         true;
 #else
-        tiling_data.checkpoint_stride > 1;
+        (tiling_data.global_null == 0 && tiling_data.conv_slot_stride == 0 && tiling_data.checkpoint_stride > 1);
 #endif
     const uint32_t token_core_budget =
         tiling_data.base_dim_count > 0 &&
@@ -424,6 +427,8 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         frontend_tiling.conv_dim = tiling_data.conv_dim;
         frontend_tiling.conv_state_slots = tiling_data.conv_state_slots;
         frontend_tiling.total_tokens = static_cast<int64_t>(win_tokens);
+        frontend_tiling.conv_slot_stride = tiling_data.conv_slot_stride;
+        frontend_tiling.global_null = tiling_data.global_null;
 
         GM_ADDR win_conv_in_ptr = is_first_win ? conv_state_ptr : conv_state_out_ptr;
         GM_ADDR win_conv_ri_ptr =
@@ -493,7 +498,8 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
                 ssm_state_read_indices_ptr,
                 static_cast<int64_t>(tiling_data.ssm_state_slots),
-                carry_in_fp32, carry_out_fp32);
+                carry_in_fp32, carry_out_fp32,
+                tiling_data.ssm_slot_stride, tiling_data.global_null);
         } else if (TILING_KEY_IS(102)) {
             qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, bfloat16_t>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
@@ -511,7 +517,8 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
                 ssm_state_read_indices_ptr,
                 static_cast<int64_t>(tiling_data.ssm_state_slots),
-                carry_in_fp32, carry_out_fp32);
+                carry_in_fp32, carry_out_fp32,
+                tiling_data.ssm_slot_stride, tiling_data.global_null);
         } else if (TILING_KEY_IS(100)) {
             qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, float>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
@@ -529,7 +536,8 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
                 ssm_state_read_indices_ptr,
                 static_cast<int64_t>(tiling_data.ssm_state_slots),
-                carry_in_fp32, carry_out_fp32);
+                carry_in_fp32, carry_out_fp32,
+                tiling_data.ssm_slot_stride, tiling_data.global_null);
         }
 
         if (!is_last_win) {

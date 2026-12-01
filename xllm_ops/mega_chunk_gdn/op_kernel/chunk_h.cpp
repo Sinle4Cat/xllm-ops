@@ -753,19 +753,23 @@ AICORE PTO_INLINE void paired_vec_store_final(
     int64_t output_final_state,
     TileUbDataND<float, C / 2, D, C / 2, D> &state_ub,
     TileUbDataND<ComputeT, C / 2, D, C / 2, D> &state_half,
-    int32_t state_half_addr)
+    int32_t state_half_addr,
+    int64_t ssm_slot_stride = 0,
+    uint32_t global_null = 0)
 {
   if (output_final_state == 0) return;
   constexpr int32_t HalfC = C / 2;
   constexpr int32_t DD = D * D;
+  const int64_t eff_ssm_stride = (ssm_slot_stride > 0) ? ssm_slot_stride : (static_cast<int64_t>(H) * DD);
+  const int32_t min_valid = (global_null != 0) ? 1 : 0;
   TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   if constexpr (StoreFinalStateCache) {
     const int32_t state_index = state_indices[0] * state_index_stride;
-    if (state_index >= 0 && state_index < state_cache_slots) {
+    if (state_index >= min_valid && state_index < state_cache_slots) {
       const int64_t cache_offset =
-          (static_cast<int64_t>(state_index) * H + head) * DD +
+          static_cast<int64_t>(state_index) * eff_ssm_stride + head * DD +
           vid * HalfC * D;
       GmShape2D cache_shape(HalfC, D);
       GmStride2D cache_stride(D);
@@ -833,7 +837,9 @@ AICORE void chunk_h_kernel(
     int32_t state_index_stride,
     int64_t state_cache_slots,
     __gm__ float *carry_in_fp32 = nullptr,
-    __gm__ float *carry_out_fp32 = nullptr)
+    __gm__ float *carry_out_fp32 = nullptr,
+    int64_t ssm_slot_stride = 0,
+    uint32_t global_null = 0)
 {
   // chunk_h advances the recurrent hidden state chunk by chunk:
   //   ws_i      = W_i @ S_i
@@ -1509,11 +1515,11 @@ AICORE void chunk_h_kernel(
     paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
         FS_handle, final_state_cache, state_indices, head0, H, vid,
         state_index_stride, state_cache_slots, output_final_state, s_ub,
-        s_ub_half, S_UB_HALF);
+        s_ub_half, S_UB_HALF, ssm_slot_stride, global_null);
     paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
         FS_handle, final_state_cache, state_indices, head1, H, vid,
         state_index_stride, state_cache_slots, output_final_state, s_alt_ub,
-        s_ub_half, S_UB_HALF);
+        s_ub_half, S_UB_HALF, ssm_slot_stride, global_null);
 #ifndef MEGA_STOP_AFTER_H
     ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (7 << 8));
 #endif
@@ -1594,10 +1600,12 @@ AICORE void chunk_h_kernel(
              SINGLE_CACHE_LINE);
         dsb(DSB_DDR);
 #endif
+        const int32_t min_valid = (global_null != 0) ? 1 : 0;
+        const int64_t eff_ssm_stride = (ssm_slot_stride > 0) ? ssm_slot_stride : (static_cast<int64_t>(H) * DD);
         const int32_t state_index = initial_state_indices[seq_idx];
-        if (state_index >= 0 && state_index < state_cache_slots) {
+        if (state_index >= min_valid && state_index < state_cache_slots) {
           const int64_t cache_offset =
-              (static_cast<int64_t>(state_index) * H + head) * DD +
+              static_cast<int64_t>(state_index) * eff_ssm_stride + head * DD +
               vid * HalfC * D;
 #if defined(GDN_A5_KERNEL) && \
     !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
@@ -2180,11 +2188,13 @@ AICORE void chunk_h_kernel(
         TASSIGN(carry_store, S_UB);
         TSTORE(carry_global, carry_store);
       } else if constexpr (StoreFinalStateCache) {
+        const int32_t min_valid = (global_null != 0) ? 1 : 0;
+        const int64_t eff_ssm_stride = (ssm_slot_stride > 0) ? ssm_slot_stride : (static_cast<int64_t>(H) * DD);
         const int32_t state_index =
             state_indices[seq_idx] * state_index_stride;
-        if (state_index >= 0 && state_index < state_cache_slots) {
+        if (state_index >= min_valid && state_index < state_cache_slots) {
           const int64_t cache_offset =
-              (static_cast<int64_t>(state_index) * H + head) * DD +
+              static_cast<int64_t>(state_index) * eff_ssm_stride + head * DD +
               vid * HalfC * D;
           GmShape2D cache_shape(HalfC, D);
           GmStride2D cache_stride(D);
