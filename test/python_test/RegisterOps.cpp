@@ -2272,28 +2272,54 @@ mega_gdn_mtp_decode(
     const at::Tensor& write_state_indices,
     const at::Tensor& num_accepted_tokens,
     const at::Tensor& norm_weight,
-    bool fla_ssm_state_layout) {
-  at::Tensor conv_out = at::empty_like(qkv);
-  at::Tensor out = at::empty_like(z);
+    bool fla_ssm_state_layout,
+    int64_t conv_slot_stride = 0,
+    int64_t ssm_slot_stride = 0,
+    bool global_null = false,
+    bool paged_ssm_mode = false,
+    int64_t query_cap = 0,
+    int64_t state_slots = 0) {
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
+  const bool explicit_strided =
+      paged_ssm_mode || conv_slot_stride > 0 || ssm_slot_stride > 0;
+  const bool conv_state_noncontig = !explicit_strided && !conv_state.is_contiguous();
+  const bool ssm_state_noncontig = !explicit_strided && !ssm_state.is_contiguous();
+  at::Tensor conv_state_work =
+      conv_state_noncontig ? conv_state.contiguous() : conv_state;
+  at::Tensor ssm_state_work =
+      ssm_state_noncontig ? ssm_state.contiguous() : ssm_state;
   EXEC_NPU_CMD(aclnnMegaGdnMtpDecode,
                qkv,
                z,
                b,
                a,
                conv_weight,
-               conv_state,
+               conv_state_work,
                a_log,
                dt_bias,
-               ssm_state,
+               ssm_state_work,
                read_state_indices,
                write_state_indices,
                num_accepted_tokens,
                norm_weight,
                fla_ssm_state_layout,
+               conv_slot_stride,
+               ssm_slot_stride,
+               global_null,
+               paged_ssm_mode,
+               query_cap,
+               state_slots,
                conv_out,
-               conv_state,
-               ssm_state,
+               conv_state_work,
+               ssm_state_work,
                out);
+  if (conv_state_noncontig) {
+    conv_state.copy_(conv_state_work);
+  }
+  if (ssm_state_noncontig) {
+    ssm_state.copy_(ssm_state_work);
+  }
   return std::tuple<at::Tensor, at::Tensor&, at::Tensor&, at::Tensor>(
       conv_out, conv_state, ssm_state, out);
 }
@@ -2317,7 +2343,13 @@ at::Tensor mega_gdn_prefill_op(
     const at::Tensor& minus_identity,
     const at::Tensor& cu_seqlens,
     const at::Tensor& norm_weight,
-    int64_t num_matrices) {
+    int64_t num_matrices,
+    int64_t conv_slot_stride = 0,
+    int64_t ssm_slot_stride = 0,
+    int64_t conv_state_slots = 0,
+    int64_t conv_state_len = 0,
+    int64_t ssm_state_slots = 0,
+    bool global_null = false) {
   uint64_t ffts_addr = 0;
   const char* soc_name = aclrtGetSocName();
   const bool is_ascend950 =
@@ -2347,8 +2379,9 @@ at::Tensor mega_gdn_prefill_op(
   int64_t ffts_addr_arg = static_cast<int64_t>(ffts_addr);
 
   at::Tensor out = at::empty(z.sizes(), z.options());
-  const bool conv_state_noncontig = !conv_state.is_contiguous();
-  const bool ssm_cache_noncontig = !ssm_cache.is_contiguous();
+  const bool explicit_strided = conv_slot_stride > 0 || ssm_slot_stride > 0;
+  const bool conv_state_noncontig = !explicit_strided && !conv_state.is_contiguous();
+  const bool ssm_cache_noncontig = !explicit_strided && !ssm_cache.is_contiguous();
   at::Tensor conv_state_work =
       conv_state_noncontig ? conv_state.contiguous() : conv_state;
   at::Tensor ssm_cache_work =
@@ -2374,6 +2407,12 @@ at::Tensor mega_gdn_prefill_op(
                norm_weight,
                ffts_addr_arg,
                num_matrices,
+               conv_slot_stride,
+               ssm_slot_stride,
+               conv_state_slots,
+               conv_state_len,
+               ssm_state_slots,
+               global_null,
                out,
                conv_state_work,
                ssm_cache_work);
@@ -2829,10 +2868,41 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("write_state_indices"),
         pybind11::arg("num_accepted_tokens"),
         pybind11::arg("norm_weight"),
-        pybind11::arg("fla_ssm_state_layout") = true);
+        pybind11::arg("fla_ssm_state_layout") = true,
+        pybind11::arg("conv_slot_stride") = 0,
+        pybind11::arg("ssm_slot_stride") = 0,
+        pybind11::arg("global_null") = false,
+        pybind11::arg("paged_ssm_mode") = false,
+        pybind11::arg("query_cap") = 0,
+        pybind11::arg("state_slots") = 0);
   m.def("mega_gdn_prefill_op",
         &mega_gdn_prefill_op,
-        "mega_gdn_prefill_op");
+        "mega_gdn_prefill_op",
+        pybind11::arg("mixed_qkv"),
+        pybind11::arg("b"),
+        pybind11::arg("a"),
+        pybind11::arg("z"),
+        pybind11::arg("conv_weight"),
+        pybind11::arg("conv_state"),
+        pybind11::arg("a_log"),
+        pybind11::arg("dt_bias"),
+        pybind11::arg("conv_state_read_indices"),
+        pybind11::arg("conv_state_write_indices"),
+        pybind11::arg("ssm_state_read_indices"),
+        pybind11::arg("ssm_state_write_indices"),
+        pybind11::arg("ssm_cache"),
+        pybind11::arg("mask_lower"),
+        pybind11::arg("mask_full"),
+        pybind11::arg("minus_identity"),
+        pybind11::arg("cu_seqlens"),
+        pybind11::arg("norm_weight"),
+        pybind11::arg("num_matrices"),
+        pybind11::arg("conv_slot_stride") = 0,
+        pybind11::arg("ssm_slot_stride") = 0,
+        pybind11::arg("conv_state_slots") = 0,
+        pybind11::arg("conv_state_len") = 0,
+        pybind11::arg("ssm_state_slots") = 0,
+        pybind11::arg("global_null") = false);
   m.def("layer_norm_fwd", &layer_norm_fwd_impl_npu, "layer_norm_fwd");
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");

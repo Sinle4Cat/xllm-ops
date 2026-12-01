@@ -196,14 +196,17 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     const gert::Shape& a   = context->GetInputShape(kA)->GetStorageShape();
     const gert::Shape& cw  = context->GetInputShape(kConvWeight)->GetStorageShape();
     const gert::Shape& cs  = context->GetInputShape(kConvState)->GetStorageShape();
+    const gert::Shape& al  = context->GetInputShape(kALog)->GetStorageShape();
+    const gert::Shape& dt  = context->GetInputShape(kDtBias)->GetStorageShape();
     const gert::Shape& ss  = context->GetInputShape(kSsmState)->GetStorageShape();
     const gert::Shape& pg  = context->GetInputShape(kReadStateIndices)->GetStorageShape();
     const gert::Shape& st  = context->GetInputShape(kWriteStateIndices)->GetStorageShape();
     const gert::Shape& ac  = context->GetInputShape(kNumAcceptedTokens)->GetStorageShape();
     const gert::Shape& nw  = context->GetInputShape(kNormWeight)->GetStorageShape();
     if (qkv.GetDimNum() != 2 || z.GetDimNum() != 3 || b.GetDimNum() != 2 || a.GetDimNum() != 2 ||
-        cw.GetDimNum() != 2 || cs.GetDimNum() != 1 || ss.GetDimNum() != 1 ||
-        pg.GetDimNum() != 2 || st.GetDimNum() != 1 || ac.GetDimNum() != 1 || nw.GetDimNum() != 1) {
+        cw.GetDimNum() != 2 || cs.GetDimNum() != 1 || al.GetDimNum() != 1 || dt.GetDimNum() != 1 ||
+        ss.GetDimNum() != 1 || pg.GetDimNum() != 2 || st.GetDimNum() != 1 ||
+        ac.GetDimNum() != 1 || nw.GetDimNum() != 1) {
       return ge::GRAPH_FAILED;
     }
     const int64_t max_tokens = qkv.GetDim(0);
@@ -221,7 +224,8 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
         conv_dim <= 0 || conv_dim % kHeadDim != 0 || qk_width <= 0 || qk_width % (2 * kHeadDim) != 0 ||
         !IsSupportedHeadGeometry(nk, nv) ||
         !HasShape(z, {max_tokens, nv, kHeadDim}) || !HasShape(b, {max_tokens, nv}) || !HasShape(a, {max_tokens, nv}) ||
-        !HasShape(cw, {4, conv_dim}) || !HasShape(st, {batch_sz + 1}) || !HasShape(ac, {batch_sz}) ||
+        !HasShape(cw, {4, conv_dim}) || !HasShape(al, {nv}) || !HasShape(dt, {nv}) ||
+        !HasShape(st, {batch_sz + 1}) || !HasShape(ac, {batch_sz}) ||
         !HasShape(nw, {kHeadDim}) ||
         cs_stride < (q_cap + 2) * conv_dim || ss_stride < nv * kHeadDim * kHeadDim ||
         cs.GetDim(0) < (st_slots - 1) * cs_stride + (q_cap + 2) * conv_dim ||

@@ -35,12 +35,12 @@ __aicore__ inline int32_t CompactActiveBatchesViaUb(
   auto* startsUb = reinterpret_cast<__ubuf__ int32_t*>(kUbAcc);          // up to 65 int32 (512 B)
   auto* accUb    = reinterpret_cast<__ubuf__ int32_t*>(kUbAcc + 512);    // up to 64 int32 (512 B)
   auto* pagesUb  = reinterpret_cast<__ubuf__ int32_t*>(kUbAcc + 1024);   // up to 64*17 int32 (4352 B)
-  const uint16_t stBlk = static_cast<uint16_t>((B + 1 + 7) / 8);
-  const uint16_t acBlk = static_cast<uint16_t>((B + 7) / 8);
-  const uint16_t pgBlk = static_cast<uint16_t>((B * Q + 7) / 8);
-  copy_gm_to_ubuf(startsUb,   startsGm,   0, 1, stBlk, 0, 0);
-  copy_gm_to_ubuf(accUb,      acceptedGm, 0, 1, acBlk, 0, 0);
-  copy_gm_to_ubuf(pagesUb,    pagesGm,    0, 1, pgBlk, 0, 0);
+  const uint32_t stBytes = static_cast<uint32_t>((B + 1) * 4);
+  const uint32_t acBytes = static_cast<uint32_t>(B * 4);
+  const uint32_t pgBytes = static_cast<uint32_t>(B * Q * 4);
+  copy_gm_to_ubuf_align_b32(startsUb, startsGm,   0, 1, stBytes, 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(accUb,    acceptedGm, 0, 1, acBytes, 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(pagesUb,  pagesGm,    0, 1, pgBytes, 0, 0, 0, 0);
   set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
   wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
 
@@ -150,7 +150,6 @@ __aicore__ inline void PrecomputeGatesPagedViaMte2(
 
   int32_t loadedStart = -1;
   int32_t loadedLen = 0;
-  int32_t loadedRem = 0;
 
   int32_t hi = 0;
   while (hi < headCount) {
@@ -162,11 +161,9 @@ __aicore__ inline void PrecomputeGatesPagedViaMte2(
       const int32_t hv     = headHv[hi];
       if (qStart != loadedStart || qLen != loadedLen) {
         const int64_t elemStart = static_cast<int64_t>(qStart) * NV;
-        const int64_t alignedStart = elemStart & ~15LL;
-        loadedRem = static_cast<int32_t>(elemStart - alignedStart);
-        const uint16_t blocks = static_cast<uint16_t>((loadedRem + qLen * NV + 15) / 16);
-        copy_gm_to_ubuf(aUb, aGm + alignedStart, 0, 1, blocks, 0, 0);
-        copy_gm_to_ubuf(bUb, bGm + alignedStart, 0, 1, blocks, 0, 0);
+        const uint32_t copyBytes = static_cast<uint32_t>(qLen * NV * 2);
+        copy_gm_to_ubuf_align_b16(aUb, aGm + elemStart, 0, 1, copyBytes, 0, 0, 0, 0);
+        copy_gm_to_ubuf_align_b16(bUb, bGm + elemStart, 0, 1, copyBytes, 0, 0, 0, 0);
         set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
         wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
         loadedStart = qStart;
@@ -175,7 +172,7 @@ __aicore__ inline void PrecomputeGatesPagedViaMte2(
       const float expAVal = expALog[hv];
       const float dtVal   = dtBias[hv];
       for (int32_t t = 0; t < qLen; ++t) {
-        const int32_t off = loadedRem + t * NV + hv;
+        const int32_t off = t * NV + hv;
         aPackBf16[p] = aUb[off];
         bPackBf16[p] = bUb[off];
         expAPack[p]  = expAVal;

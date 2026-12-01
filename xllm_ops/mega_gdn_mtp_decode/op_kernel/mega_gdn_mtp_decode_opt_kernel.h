@@ -242,7 +242,6 @@ __aicore__ inline void PrecomputeGatesViaMte2(
 
   const int32_t maxHeadsPerChunk = 64 / S;
   int32_t loadedBatch = -1;
-  int32_t loadedRem = 0;
 
   for (int32_t h0 = 0; h0 < headCount; h0 += maxHeadsPerChunk) {
     const int32_t hc = (headCount - h0 < maxHeadsPerChunk) ? (headCount - h0) : maxHeadsPerChunk;
@@ -252,11 +251,9 @@ __aicore__ inline void PrecomputeGatesViaMte2(
       const int32_t hv   = headHv[h0 + hi];
       if (bIdx != loadedBatch) {
         const int64_t elemStart = static_cast<int64_t>(bIdx) * S * NV;
-        const int64_t alignedStart = elemStart & ~15LL;
-        loadedRem = static_cast<int32_t>(elemStart - alignedStart);
-        const uint16_t blocks = static_cast<uint16_t>((loadedRem + S * NV + 15) / 16);
-        copy_gm_to_ubuf(aUb, aGm + alignedStart, 0, 1, blocks, 0, 0);
-        copy_gm_to_ubuf(bUb, bGm + alignedStart, 0, 1, blocks, 0, 0);
+        const uint32_t copyBytes = static_cast<uint32_t>(S * NV * 2);
+        copy_gm_to_ubuf_align_b16(aUb, aGm + elemStart, 0, 1, copyBytes, 0, 0, 0, 0);
+        copy_gm_to_ubuf_align_b16(bUb, bGm + elemStart, 0, 1, copyBytes, 0, 0, 0, 0);
         set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
         wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);
         loadedBatch = bIdx;
@@ -264,7 +261,7 @@ __aicore__ inline void PrecomputeGatesViaMte2(
       const float expAVal = expALog[hv];
       const float dtVal   = dtBias[hv];
       for (int32_t t = 0; t < S; ++t) {
-        const int32_t off = loadedRem + t * NV + hv;
+        const int32_t off = t * NV + hv;
         aPackBf16[p] = aUb[off];
         bPackBf16[p] = bUb[off];
         expAPack[p]  = expAVal;
@@ -345,10 +342,10 @@ __aicore__ inline void InitStaticParams(__gm__ bfloat16_t* normWGm,
   auto* ones64   = reinterpret_cast<__ubuf__ float*>(kUbOnes64);
   auto* twenty64 = reinterpret_cast<__ubuf__ float*>(kUbTwenty64);
 
-  const uint16_t nvBlocks = static_cast<uint16_t>((NV + 7) / 8);
-  copy_gm_to_ubuf(normWTmp, normWGm,  0, 1, 8, 0, 0);
-  copy_gm_to_ubuf(expALog,  aLogGm,   0, 1, nvBlocks, 0, 0);
-  copy_gm_to_ubuf(dtBias,   dtBiasGm, 0, 1, nvBlocks, 0, 0);
+  const uint32_t nvBytes = static_cast<uint32_t>(NV * 4);
+  copy_gm_to_ubuf(normWTmp, normWGm, 0, 1, 8, 0, 0);
+  copy_gm_to_ubuf_align_b32(expALog, aLogGm,   0, 1, nvBytes, 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b32(dtBias,  dtBiasGm, 0, 1, nvBytes, 0, 0, 0, 0);
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
 
   vector_dup(ones64,   1.0f,  1, 1, 1, 8, 8);
