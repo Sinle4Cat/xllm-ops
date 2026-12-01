@@ -56,6 +56,10 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   KERNEL_TASK_TYPE(20210, KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(30208, KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(30200, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(40208, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(40200, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(50208, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(50200, KERNEL_TYPE_MIX_AIV_1_0);
   if ASCEND_IS_AIC {
     return;
   }
@@ -92,29 +96,77 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   auto* pSS_bf16 = reinterpret_cast<__gm__ bfloat16_t*>(ssmState);
   auto* pSSO_bf16= reinterpret_cast<__gm__ bfloat16_t*>(ssmStateOut);
 
-  // Paged discrete-SSM fast paths (vLLM-Ascend 0.30.0)
+  // Paged discrete-SSM fast paths (vLLM-Ascend 0.30.0): FP32 (301xx/302xx), FP16 (401xx/402xx), BF16 (501xx/502xx)
   if (TILING_KEY_IS(30108)) {
-    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 8>(
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 8, float>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
         pCSO, pSSO_f32, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
         static_cast<int32_t>(td.state_slots), td.global_null != 0);
     return;
   } else if (TILING_KEY_IS(30100)) {
-    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 0>(
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 0, float>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
         pCSO, pSSO_f32, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
         static_cast<int32_t>(td.state_slots), td.global_null != 0);
     return;
   } else if (TILING_KEY_IS(30208)) {
-    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 8>(
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 8, float>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
         pCO, pCSO, pSSO_f32, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
         static_cast<int32_t>(td.state_slots), td.global_null != 0);
     return;
   } else if (TILING_KEY_IS(30200)) {
-    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 0>(
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 0, float>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW,
         pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(40108)) {
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 8, half>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW,
+        pCSO, pSSO_f16, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(40100)) {
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 0, half>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW,
+        pCSO, pSSO_f16, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(40208)) {
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 8, half>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW,
+        pCO, pCSO, pSSO_f16, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(40200)) {
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 0, half>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW,
+        pCO, pCSO, pSSO_f16, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(50108)) {
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 8, bfloat16_t>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW,
+        pCSO, pSSO_bf16, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(50100)) {
+    mega_gdn_paged_opt::RunPagedFusedQkGroup<true, 0, bfloat16_t>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW,
+        pCSO, pSSO_bf16, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(50208)) {
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 8, bfloat16_t>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW,
+        pCO, pCSO, pSSO_bf16, pOut, B, 8, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
+        static_cast<int32_t>(td.state_slots), td.global_null != 0);
+    return;
+  } else if (TILING_KEY_IS(50200)) {
+    mega_gdn_paged_opt::RunPagedHeadBalanced<true, 0, bfloat16_t>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW,
+        pCO, pCSO, pSSO_bf16, pOut, B, S, NK, NV, td.conv_slot_stride, td.ssm_slot_stride,
         static_cast<int32_t>(td.state_slots), td.global_null != 0);
     return;
   }

@@ -232,7 +232,22 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
         ss.GetDim(0) < (st_slots - 1) * ss_stride + nv * kHeadDim * kHeadDim) {
       return ge::GRAPH_FAILED;
     }
-    if (context->GetInputDesc(kSsmState)->GetDataType() != ge::DT_FLOAT) {
+    const ge::DataType paged_ssm_dtype = context->GetInputDesc(kSsmState)->GetDataType();
+    uint64_t paged_state_key_offset = 0;
+    int64_t paged_ssm_elem_bytes = 4;
+    if (paged_ssm_dtype == ge::DT_FLOAT) {
+      paged_state_key_offset = 0;
+      paged_ssm_elem_bytes = 4;
+    } else if (paged_ssm_dtype == ge::DT_FLOAT16) {
+      paged_state_key_offset = 10000;
+      paged_ssm_elem_bytes = 2;
+    } else if (paged_ssm_dtype == ge::DT_BF16) {
+      paged_state_key_offset = 20000;
+      paged_ssm_elem_bytes = 2;
+    } else {
+      return ge::GRAPH_FAILED;
+    }
+    if ((cs_stride * 2) % 32 != 0 || (ss_stride * paged_ssm_elem_bytes) % 32 != 0) {
       return ge::GRAPH_FAILED;
     }
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
@@ -269,7 +284,7 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     tiling.set_global_null(*global_null_ptr ? 1 : 0);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-    context->SetTilingKey(tkey);
+    context->SetTilingKey(paged_state_key_offset + tkey);
     context->SetBlockDim(bdim);
     size_t* ws = context->GetWorkspaceSizes(1);
     ws[0] = platform.GetLibApiWorkSpaceSize();

@@ -187,25 +187,48 @@ __aicore__ inline void PrecomputeGatesPagedViaMte2(
   }
 }
 
+// Unpack 16384 StateT (half/bfloat16_t) from hBuf[32KB..64KB) -> hBuf[0..64KB) FP32 in-place
+// with an explicit pipe_barrier(PIPE_V) between the two vconv passes.
+template <typename StateT>
+__aicore__ inline void UnpackPagedState16KInPlace(__ubuf__ float* hBuf, __ubuf__ float* accBuf) {
+  if constexpr (!IsSameType<StateT, float>::value) {
+    auto* src16  = reinterpret_cast<__ubuf__ StateT*>(hBuf) + kSsmElems;
+    auto* accU16 = reinterpret_cast<__ubuf__ uint16_t*>(accBuf);
+    auto* hiU16  = reinterpret_cast<__ubuf__ uint16_t*>(src16 + 8192);
+    vor(accU16, hiU16, hiU16, 64, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    if constexpr (IsSameType<StateT, bfloat16_t>::value) {
+      vconv_bf162f32(hBuf, src16, 128, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
+      vconv_bf162f32(hBuf + 8192, reinterpret_cast<__ubuf__ bfloat16_t*>(accBuf), 128, 1, 1, 8, 4);
+    } else {
+      vconv_f162f32(hBuf, src16, 128, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
+      vconv_f162f32(hBuf + 8192, reinterpret_cast<__ubuf__ half*>(accBuf), 128, 1, 1, 8, 4);
+    }
+    pipe_barrier(PIPE_V);
+  }
+}
+
 // ============================================================================
-// Deadlock-Free Discrete-Page Recurrent Engine (FP32 state, FLA [K, V] layout)
+// Deadlock-Free Discrete-Page Recurrent Engine (FP32 / FP16 / BF16 state, FLA [K, V] layout)
 // Tracks per-buffer MTE3->V and MTE3->MTE2 flags explicitly so arbitrary qLen
 // (1..17) and arbitrary valid/invalid discrete page slots are 100% hazard-free.
 // ============================================================================
-template <bool Fla>
-__aicore__ inline int32_t RunPagedHeadRecurrentFp32(
+template <bool Fla, typename StateT = float>
+__aicore__ inline int32_t RunPagedHeadRecurrent(
     int32_t qLen,
     int32_t initBuf,
     bool mte3ToV[2],
     bool mte3ToMte2[2],
     bool hasNextHead,
-    __gm__ float* nextHInitGm,
+    __gm__ StateT* nextHInitGm,
     __ubuf__ float* qBaseFp32,
     __ubuf__ float* kBaseFp32,
     __ubuf__ bfloat16_t* vBaseBf16,
     const float* headDecay,
     const float* headBeta,
-    __gm__ float* ssmStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
     int64_t ssmSlotStride,
     int64_t headElemOffset,
     const int32_t* writeSlots,
@@ -238,6 +261,13 @@ __aicore__ inline int32_t RunPagedHeadRecurrentFp32(
 
     if (t == 0) {
       wait_flag(PIPE_MTE2, PIPE_V, srcEv);
+      if constexpr (!IsSameType<StateT, float>::value) {
+        if (mte3ToV[srcBuf]) {
+          wait_flag(PIPE_MTE3, PIPE_V, srcEv);
+          mte3ToV[srcBuf] = false;
+        }
+        UnpackPagedState16KInPlace<StateT>(hSrc, accBuf);
+      }
     }
 
     // Step 1: pred = hSrc^T * k_t (hDst MTE3 keeps draining in parallel!)
@@ -284,32 +314,57 @@ __aicore__ inline int32_t RunPagedHeadRecurrentFp32(
 
     const bool isLast    = (t == qLen - 1);
     const bool isSecLast = (t == qLen - 2);
+    const int32_t wSlot  = writeSlots[t];
 
-    // Prefetch next head's H_init into dead hSrc on the last token!
-    if (isLast && hasNextHead) {
-      set_flag(PIPE_V, PIPE_MTE2, srcEv);
-      wait_flag(PIPE_V, PIPE_MTE2, srcEv);
-      if (mte3ToMte2[srcBuf]) {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, srcEv);
-        mte3ToMte2[srcBuf] = false;
+    if constexpr (IsSameType<StateT, float>::value) {
+      // Prefetch next head's H_init into dead hSrc on the last token!
+      if (isLast && hasNextHead) {
+        set_flag(PIPE_V, PIPE_MTE2, srcEv);
+        wait_flag(PIPE_V, PIPE_MTE2, srcEv);
+        if (mte3ToMte2[srcBuf]) {
+          wait_flag(PIPE_MTE3, PIPE_MTE2, srcEv);
+          mte3ToMte2[srcBuf] = false;
+        }
+        LoadState16K<StateT>(hSrc, nextHInitGm);
+        set_flag(PIPE_MTE2, PIPE_V, srcEv);
       }
-      copy_gm_to_ubuf(hSrc, nextHInitGm, 0, 1, 2048, 0, 0);
-      set_flag(PIPE_MTE2, PIPE_V, srcEv);
-    }
 
-    // Step 5: Stream hDst checkpoint directly to discrete page slot writeSlots[t]
-    const int32_t wSlot = writeSlots[t];
-    if (IsValidSlot(wSlot, stateSlots, globalNull)) {
-      __gm__ float* dstGm = ssmStateOutGm + static_cast<int64_t>(wSlot) * ssmSlotStride + headElemOffset;
-      set_flag(PIPE_V, PIPE_MTE3, dstEv);
-      wait_flag(PIPE_V, PIPE_MTE3, dstEv);
-      copy_ubuf_to_gm(dstGm, hDst, 0, 1, 2048, 0, 0);
-      if (isSecLast && hasNextHead) {
-        set_flag(PIPE_MTE3, PIPE_MTE2, dstEv);
-        mte3ToMte2[dstBuf] = true;
-      } else {
-        set_flag(PIPE_MTE3, PIPE_V, dstEv);
-        mte3ToV[dstBuf] = true;
+      // Step 5: Stream hDst checkpoint directly to discrete page slot writeSlots[t]
+      if (IsValidSlot(wSlot, stateSlots, globalNull)) {
+        __gm__ float* dstGm = ssmStateOutGm + static_cast<int64_t>(wSlot) * ssmSlotStride + headElemOffset;
+        set_flag(PIPE_V, PIPE_MTE3, dstEv);
+        wait_flag(PIPE_V, PIPE_MTE3, dstEv);
+        copy_ubuf_to_gm(dstGm, hDst, 0, 1, 2048, 0, 0);
+        if (isSecLast && hasNextHead) {
+          set_flag(PIPE_MTE3, PIPE_MTE2, dstEv);
+          mte3ToMte2[dstBuf] = true;
+        } else {
+          set_flag(PIPE_MTE3, PIPE_V, dstEv);
+          mte3ToV[dstBuf] = true;
+        }
+      }
+    } else {
+      // Step 5 (low-prec BF16/FP16 ZERO-STALL async pipeline!):
+      // hSrc is dead for PIPE_V (and mte3ToV[srcBuf] is guaranteed false).
+      // Cast FP32 hDst -> hSrc[0..32KB) and issue coalesced 32 KB async MTE3 store;
+      // on last token with hasNextHead, MTE2 loads next head into DISJOINT hSrc[32KB..64KB)
+      // in parallel with both MTE3 (hSrc[0..32KB)) and Step 6 Readout (hDst)!
+      if (IsValidSlot(wSlot, stateSlots, globalNull)) {
+        auto* out16 = reinterpret_cast<__ubuf__ StateT*>(hSrc);
+        CastFp32ToState16K<StateT>(out16, hDst);
+        __gm__ StateT* dstGm = ssmStateOutGm + static_cast<int64_t>(wSlot) * ssmSlotStride + headElemOffset;
+        set_flag(PIPE_V, PIPE_MTE3, srcEv);
+        wait_flag(PIPE_V, PIPE_MTE3, srcEv);
+        copy_ubuf_to_gm(dstGm, out16, 0, 1, 1024, 0, 0);
+        set_flag(PIPE_MTE3, PIPE_V, srcEv);
+        mte3ToV[srcBuf] = true;
+      }
+
+      if (isLast && hasNextHead) {
+        set_flag(PIPE_V, PIPE_MTE2, srcEv);
+        wait_flag(PIPE_V, PIPE_MTE2, srcEv);
+        LoadState16K<StateT>(hSrc, nextHInitGm);
+        set_flag(PIPE_MTE2, PIPE_V, srcEv);
       }
     }
 
@@ -327,7 +382,7 @@ __aicore__ inline int32_t RunPagedHeadRecurrentFp32(
 // ENGINE 1: PAGED FUSED QK-GROUP (KERNEL_TYPE_AIV_ONLY, ZERO SyncAll, ZERO convOut GM write!)
 // Primary champion for B=8, Q=8 (32 cores = 1 QK-group/core) and Q=1 ordinary decode!
 // ============================================================================
-template <bool Fla, int32_t StaticQ>
+template <bool Fla, int32_t StaticQ, typename StateT = float>
 __aicore__ inline void RunPagedFusedQkGroup(
     __gm__ bfloat16_t* qkvGm,
     __gm__ bfloat16_t* zGm,
@@ -337,13 +392,13 @@ __aicore__ inline void RunPagedFusedQkGroup(
     __gm__ bfloat16_t* convStateGm,
     __gm__ float* aLogGm,
     __gm__ float* dtBiasGm,
-    __gm__ float* ssmStateGm,
+    __gm__ StateT* ssmStateGm,
     __gm__ int32_t* pagesGm,
     __gm__ int32_t* startsGm,
     __gm__ int32_t* acceptedGm,
     __gm__ bfloat16_t* normWGm,
     __gm__ bfloat16_t* convStateOutGm,
-    __gm__ float* ssmStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t runtimeQ,
@@ -446,10 +501,9 @@ __aicore__ inline void RunPagedFusedQkGroup(
       wait_flag(PIPE_MTE3, PIPE_MTE2, initEv);
       mte3ToMte2[curInitBuf] = false;
     }
-    copy_gm_to_ubuf(reinterpret_cast<__ubuf__ float*>(initBufAddr),
-                    ssmStateGm + static_cast<int64_t>(rSsmSlot) * ssmSlotStride +
-                        static_cast<int64_t>(hv0) * kSsmElems,
-                    0, 1, 2048, 0, 0);
+    LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(initBufAddr),
+                         ssmStateGm + static_cast<int64_t>(rSsmSlot) * ssmSlotStride +
+                             static_cast<int64_t>(hv0) * kSsmElems);
     set_flag(PIPE_MTE2, PIPE_V, initEv);
 
     // Drain any prior MTE3 on convBuf before using it for Conv1d scratch
@@ -594,12 +648,12 @@ __aicore__ inline void RunPagedFusedQkGroup(
                       0, static_cast<uint16_t>(qLen), 8, zOutStrideBlk, 0);
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
 
-      __gm__ float* nextHInitGm = hasNextHeadInGrp
+      __gm__ StateT* nextHInitGm = hasNextHeadInGrp
           ? (ssmStateGm + static_cast<int64_t>(rSsmSlot) * ssmSlotStride +
              static_cast<int64_t>(hv + 1) * kSsmElems)
           : nullptr;
 
-      headInitBuf = RunPagedHeadRecurrentFp32<Fla>(
+      headInitBuf = RunPagedHeadRecurrent<Fla, StateT>(
           qLen, headInitBuf, mte3ToV, mte3ToMte2,
           hasNextHeadInGrp, nextHInitGm,
           qCacheFp32, kCacheFp32,
@@ -648,7 +702,7 @@ __aicore__ inline void RunPagedFusedQkGroup(
 //   - StaticQ=8 Zero-Stall Ping-Pong Q/K/V/Z Prefetch Phase 2 (fits in 20.5KB <= 23.7KB!)
 //   - Native discrete 2D [B, Q] SSM page table + padded bank strides + ragged qLen!
 // ============================================================================
-template <bool Fla, int32_t StaticQ>
+template <bool Fla, int32_t StaticQ, typename StateT = float>
 __aicore__ inline void RunPagedHeadBalanced(
     __gm__ bfloat16_t* qkvGm,
     __gm__ bfloat16_t* zGm,
@@ -658,14 +712,14 @@ __aicore__ inline void RunPagedHeadBalanced(
     __gm__ bfloat16_t* convStateGm,
     __gm__ float* aLogGm,
     __gm__ float* dtBiasGm,
-    __gm__ float* ssmStateGm,
+    __gm__ StateT* ssmStateGm,
     __gm__ int32_t* pagesGm,
     __gm__ int32_t* startsGm,
     __gm__ int32_t* acceptedGm,
     __gm__ bfloat16_t* normWGm,
     __gm__ bfloat16_t* convOutGm,
     __gm__ bfloat16_t* convStateOutGm,
-    __gm__ float* ssmStateOutGm,
+    __gm__ StateT* ssmStateOutGm,
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t runtimeQ,
@@ -946,10 +1000,9 @@ __aicore__ inline void RunPagedHeadBalanced(
   }
 
   // Prefetch Head 0 H_init into hBuf0 immediately!
-  copy_gm_to_ubuf(reinterpret_cast<__ubuf__ float*>(kUbH0),
-                  ssmStateGm + static_cast<int64_t>(vReadSsm[0]) * ssmSlotStride +
-                      static_cast<int64_t>(vHv[0]) * kSsmElems,
-                  0, 1, 2048, 0, 0);
+  LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(kUbH0),
+                       ssmStateGm + static_cast<int64_t>(vReadSsm[0]) * ssmSlotStride +
+                           static_cast<int64_t>(vHv[0]) * kSsmElems);
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
   constexpr int32_t kGateBufCap = 256;
@@ -1071,12 +1124,12 @@ __aicore__ inline void RunPagedHeadBalanced(
         PrecomputeGatesPagedViaMte2(1, NV, oneQs, oneQl, oneHv, oneOff, aGm, bGm, localDecay, localBeta);
       }
 
-      __gm__ float* nextHInitGm = hasNext
+      __gm__ StateT* nextHInitGm = hasNext
           ? (ssmStateGm + static_cast<int64_t>(vReadSsm[k + 1]) * ssmSlotStride +
              static_cast<int64_t>(vHv[k + 1]) * kSsmElems)
           : nullptr;
 
-      initBuf = RunPagedHeadRecurrentFp32<Fla>(
+      initBuf = RunPagedHeadRecurrent<Fla, StateT>(
           qLen, initBuf, mte3ToV, mte3ToMte2,
           hasNext, nextHInitGm,
           qCacheFp32, kCacheFp32, vBuf[cur],
@@ -1193,12 +1246,12 @@ __aicore__ inline void RunPagedHeadBalanced(
       cachedQkGrp = qkGrp;
     }
 
-    __gm__ float* nextHInitGm = hasNext
+    __gm__ StateT* nextHInitGm = hasNext
         ? (ssmStateGm + static_cast<int64_t>(vReadSsm[k + 1]) * ssmSlotStride +
            static_cast<int64_t>(vHv[k + 1]) * kSsmElems)
         : nullptr;
 
-    initBuf = RunPagedHeadRecurrentFp32<Fla>(
+    initBuf = RunPagedHeadRecurrent<Fla, StateT>(
         qLen, initBuf, mte3ToV, mte3ToMte2,
         hasNext, nextHInitGm,
         qCacheFp32, kCacheFp32, vCacheBf16,
