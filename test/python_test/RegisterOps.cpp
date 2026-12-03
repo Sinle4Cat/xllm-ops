@@ -2221,38 +2221,30 @@ mega_gdn_decode(
     const at::Tensor& write_state_indices,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_decode: conv_state must be contiguous");
+  TORCH_CHECK(ssm_state.is_contiguous(),
+              "mega_gdn_decode: ssm_state must be contiguous");
   at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
   at::Tensor out = at::empty(z.sizes(), z.options());
-  const bool conv_state_noncontig = !conv_state.is_contiguous();
-  const bool ssm_state_noncontig = !ssm_state.is_contiguous();
-  at::Tensor conv_state_work =
-      conv_state_noncontig ? conv_state.contiguous() : conv_state;
-  at::Tensor ssm_state_work =
-      ssm_state_noncontig ? ssm_state.contiguous() : ssm_state;
   EXEC_NPU_CMD(aclnnMegaGdnDecode,
                qkv,
                z,
                b,
                a,
                conv_weight,
-               conv_state_work,
+               conv_state,
                a_log,
                dt_bias,
-               ssm_state_work,
+               ssm_state,
                read_state_indices,
                write_state_indices,
                norm_weight,
                fla_ssm_state_layout,
                conv_out,
-               conv_state_work,
-               ssm_state_work,
+               conv_state,
+               ssm_state,
                out);
-  if (conv_state_noncontig) {
-    conv_state.copy_(conv_state_work);
-  }
-  if (ssm_state_noncontig) {
-    ssm_state.copy_(ssm_state_work);
-  }
   return std::tuple<at::Tensor, at::Tensor&, at::Tensor&, at::Tensor>(
       conv_out, conv_state, ssm_state, out);
 }
@@ -2279,26 +2271,26 @@ mega_gdn_mtp_decode(
     bool paged_ssm_mode = false,
     int64_t query_cap = 0,
     int64_t state_slots = 0) {
-  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
-  at::Tensor out = at::empty(z.sizes(), z.options());
   const bool explicit_strided =
       paged_ssm_mode || conv_slot_stride > 0 || ssm_slot_stride > 0;
-  const bool conv_state_noncontig = !explicit_strided && !conv_state.is_contiguous();
-  const bool ssm_state_noncontig = !explicit_strided && !ssm_state.is_contiguous();
-  at::Tensor conv_state_work =
-      conv_state_noncontig ? conv_state.contiguous() : conv_state;
-  at::Tensor ssm_state_work =
-      ssm_state_noncontig ? ssm_state.contiguous() : ssm_state;
+  if (!explicit_strided) {
+    TORCH_CHECK(conv_state.is_contiguous(),
+                "mega_gdn_mtp_decode: conv_state must be contiguous");
+    TORCH_CHECK(ssm_state.is_contiguous(),
+                "mega_gdn_mtp_decode: ssm_state must be contiguous");
+  }
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnMtpDecode,
                qkv,
                z,
                b,
                a,
                conv_weight,
-               conv_state_work,
+               conv_state,
                a_log,
                dt_bias,
-               ssm_state_work,
+               ssm_state,
                read_state_indices,
                write_state_indices,
                num_accepted_tokens,
@@ -2311,15 +2303,9 @@ mega_gdn_mtp_decode(
                query_cap,
                state_slots,
                conv_out,
-               conv_state_work,
-               ssm_state_work,
+               conv_state,
+               ssm_state,
                out);
-  if (conv_state_noncontig) {
-    conv_state.copy_(conv_state_work);
-  }
-  if (ssm_state_noncontig) {
-    ssm_state.copy_(ssm_state_work);
-  }
   return std::tuple<at::Tensor, at::Tensor&, at::Tensor&, at::Tensor>(
       conv_out, conv_state, ssm_state, out);
 }
@@ -2380,26 +2366,26 @@ at::Tensor mega_gdn_prefill_op(
 
   at::Tensor out = at::empty(z.sizes(), z.options());
   const bool explicit_strided = conv_slot_stride > 0 || ssm_slot_stride > 0;
-  const bool conv_state_noncontig = !explicit_strided && !conv_state.is_contiguous();
-  const bool ssm_cache_noncontig = !explicit_strided && !ssm_cache.is_contiguous();
-  at::Tensor conv_state_work =
-      conv_state_noncontig ? conv_state.contiguous() : conv_state;
-  at::Tensor ssm_cache_work =
-      ssm_cache_noncontig ? ssm_cache.contiguous() : ssm_cache;
+  if (!explicit_strided) {
+    TORCH_CHECK(conv_state.is_contiguous(),
+                "mega_gdn_prefill_op: conv_state must be contiguous");
+    TORCH_CHECK(ssm_cache.is_contiguous(),
+                "mega_gdn_prefill_op: ssm_cache must be contiguous");
+  }
   EXEC_NPU_CMD(aclnnMegaGdnPrefillOp,
                mixed_qkv,
                b,
                a,
                z,
                conv_weight,
-               conv_state_work,
+               conv_state,
                a_log,
                dt_bias,
                conv_state_read_indices,
                conv_state_write_indices,
                ssm_state_read_indices,
                ssm_state_write_indices,
-               ssm_cache_work,
+               ssm_cache,
                mask_lower,
                mask_full,
                minus_identity,
@@ -2414,14 +2400,8 @@ at::Tensor mega_gdn_prefill_op(
                ssm_state_slots,
                global_null,
                out,
-               conv_state_work,
-               ssm_cache_work);
-  if (conv_state_noncontig) {
-    conv_state.copy_(conv_state_work);
-  }
-  if (ssm_cache_noncontig) {
-    ssm_cache.copy_(ssm_cache_work);
-  }
+               conv_state,
+               ssm_cache);
   return out;
 }
 

@@ -197,8 +197,32 @@ uint64_t GetTilingKey(int64_t speculative_tokens) {
 }  // namespace
 
 static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
+  const auto* early_attrs = context->GetAttrs();
+  if (early_attrs != nullptr) {
+    const bool* paged_ptr = early_attrs->GetAttrPointer<bool>(4);
+    if (paged_ptr != nullptr && *paged_ptr) {
+      return ge::GRAPH_FAILED;
+    }
+  }
   ShapeInfo info;
   if (GetShapeInfo(context, info) != ge::GRAPH_SUCCESS) {
+    return ge::GRAPH_FAILED;
+  }
+
+  const ge::DataType ssm_dtype =
+      context->GetInputDesc(kSsmState)->GetDataType();
+  const auto* ssm_out_desc = context->GetOutputDesc(2);
+  if (ssm_out_desc != nullptr && ssm_out_desc->GetDataType() != ssm_dtype) {
+    return ge::GRAPH_FAILED;
+  }
+  uint64_t state_key_offset = 0;
+  if (ssm_dtype == ge::DT_FLOAT) {
+    state_key_offset = 0;
+  } else if (ssm_dtype == ge::DT_FLOAT16) {
+    state_key_offset = 10000;
+  } else if (ssm_dtype == ge::DT_BF16) {
+    state_key_offset = 20000;
+  } else {
     return ge::GRAPH_FAILED;
   }
 
@@ -210,6 +234,9 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   }
   const uint32_t aic_core_count = platform.GetCoreNumAic();
   const uint32_t aiv_core_count = platform.GetCoreNumAiv();
+  if (aic_core_count == 0 || aiv_core_count == 0) {
+    return ge::GRAPH_FAILED;
+  }
   const auto* attrs = context->GetAttrs();
   const bool* fla_ssm_state_layout =
       attrs == nullptr ? nullptr
@@ -303,11 +330,15 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   tiling.set_sequence_length(info.sequence_length);
   tiling.set_num_k_heads(info.num_k_heads);
   tiling.set_num_v_heads(info.num_v_heads);
+  tiling.set_conv_slot_stride(0);
+  tiling.set_ssm_slot_stride(0);
+  tiling.set_state_slots(0);
+  tiling.set_global_null(0);
   const size_t lib_workspace_size = platform.GetLibApiWorkSpaceSize();
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                       context->GetRawTilingData()->GetCapacity());
   context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-  context->SetTilingKey(tiling_key);
+  context->SetTilingKey(state_key_offset + tiling_key);
 
   context->SetBlockDim(block_dim);
   if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {

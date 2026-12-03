@@ -233,6 +233,11 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
       return ge::GRAPH_FAILED;
     }
     const ge::DataType paged_ssm_dtype = context->GetInputDesc(kSsmState)->GetDataType();
+    const auto* paged_ssm_out_desc = context->GetOutputDesc(2);
+    if (paged_ssm_out_desc != nullptr &&
+        paged_ssm_out_desc->GetDataType() != paged_ssm_dtype) {
+      return ge::GRAPH_FAILED;
+    }
     uint64_t paged_state_key_offset = 0;
     int64_t paged_ssm_elem_bytes = 4;
     if (paged_ssm_dtype == ge::DT_FLOAT) {
@@ -252,6 +257,9 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     }
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const uint32_t aiv_cores   = platform.GetCoreNumAiv();
+    if (aiv_cores == 0) {
+      return ge::GRAPH_FAILED;
+    }
     const uint32_t qk_groups   = static_cast<uint32_t>(batch_sz * nk);
     const uint32_t total_heads = static_cast<uint32_t>(batch_sz * nv);
     const uint32_t ratio       = static_cast<uint32_t>(nv / nk);
@@ -286,6 +294,11 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
     context->SetTilingKey(paged_state_key_offset + tkey);
     context->SetBlockDim(bdim);
+    if (use_balanced) {
+      if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+      }
+    }
     size_t* ws = context->GetWorkspaceSizes(1);
     ws[0] = platform.GetLibApiWorkSpaceSize();
     return ge::GRAPH_SUCCESS;
@@ -305,6 +318,10 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   const bool is_fla = *fla_ptr;
 
   const ge::DataType ssm_dtype = context->GetInputDesc(kSsmState)->GetDataType();
+  const auto* ssm_out_desc = context->GetOutputDesc(2);
+  if (ssm_out_desc != nullptr && ssm_out_desc->GetDataType() != ssm_dtype) {
+    return ge::GRAPH_FAILED;
+  }
   uint64_t state_key_offset = 0;
   if (ssm_dtype == ge::DT_FLOAT) {
     state_key_offset = 0;
@@ -318,6 +335,9 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
 
   auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
   const uint32_t aiv_cores = platform.GetCoreNumAiv();
+  if (aiv_cores == 0) {
+    return ge::GRAPH_FAILED;
+  }
   const uint32_t qk_groups = static_cast<uint32_t>(info.batch_size * info.num_k_heads);
   const uint32_t total_heads = static_cast<uint32_t>(info.batch_size * info.num_v_heads);
   const uint32_t ratio = static_cast<uint32_t>(info.num_v_heads / info.num_k_heads);
@@ -382,6 +402,11 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
   context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
   context->SetTilingKey(state_key_offset + tiling_key);
   context->SetBlockDim(block_dim);
+  if (use_head_balanced) {
+    if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+      return ge::GRAPH_FAILED;
+    }
+  }
 
   size_t* workspace_sizes = context->GetWorkspaceSizes(1);
   workspace_sizes[0] = platform.GetLibApiWorkSpaceSize();

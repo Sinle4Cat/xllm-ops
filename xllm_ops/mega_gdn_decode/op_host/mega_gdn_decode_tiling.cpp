@@ -198,15 +198,22 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
 
   auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
   const uint32_t aivCoreNum = platform.GetCoreNumAiv();
+  if (aivCoreNum == 0) {
+    return ge::GRAPH_FAILED;
+  }
   const uint32_t totalHeads = static_cast<uint32_t>(batchSize * numVHeads);
   const uint32_t qkGroups = static_cast<uint32_t>(batchSize * numKHeads);
   const uint32_t convTasks = static_cast<uint32_t>(convTileCount);
 
   const auto* ssmDesc = context->GetInputDesc(8);
+  const auto* ssmOutDesc = context->GetOutputDesc(2);
   if (ssmDesc == nullptr) {
     return ge::GRAPH_FAILED;
   }
   const ge::DataType ssmDtype = ssmDesc->GetDataType();
+  if (ssmOutDesc != nullptr && ssmOutDesc->GetDataType() != ssmDtype) {
+    return ge::GRAPH_FAILED;
+  }
   uint64_t stateKeyOffset = 0;
   if (ssmDtype == ge::DT_FLOAT) {
     stateKeyOffset = 0;
@@ -277,6 +284,11 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   }
   context->SetTilingKey(tilingKey);
   context->SetBlockDim(blockDim);
+  if (splitIndices) {
+    if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+      return ge::GRAPH_FAILED;
+    }
+  }
 
   size_t* workspaceSizes = context->GetWorkspaceSizes(1);
   workspaceSizes[0] = platform.GetLibApiWorkSpaceSize();

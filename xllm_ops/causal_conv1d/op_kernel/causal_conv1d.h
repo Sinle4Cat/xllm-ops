@@ -684,11 +684,11 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::PreparePackedQkvOutput(const LocalTe
         PipeBarrier<PIPE_V>();
         Adds(sumF, sumF, 1.0e-6f, headCount);
         PipeBarrier<PIPE_V>();
-        Rsqrt(sumF, sumF, headCount);
+        Sqrt(sumF, sumF, headCount);
         SetFlag<HardEvent::V_S>(packedNormVToSEvent_);
         WaitFlag<HardEvent::V_S>(packedNormVToSEvent_);
         for (int32_t h = 0; h < headCount; ++h) {
-            const float invNorm = sumF.GetValue(h);
+            const float invNorm = 1.0f / sumF.GetValue(h);
             Muls(headF[h * headDim], headF[h * headDim], invNorm, headDim);
         }
         PipeBarrier<PIPE_V>();
@@ -813,7 +813,19 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
                 Silu(currF, s0, baseDim);
                 PipeBarrier<PIPE_V>();
 
-                // Pure-vector L2Norm directly in FP32 on currF using dead s0 as reduceTmp/normF!
+                const int32_t outSlot = t & 1;
+                LocalTensor<T> outSlotT = outT[outSlot * MAX_BLOCK_DIM];
+                LocalTensor<PackedQkvT> outSlotPacked = outPacked[outSlot * MAX_BLOCK_DIM];
+                if (t >= 2) {
+                    WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+                }
+
+                // Preserve existing post-SiLU BF16 rounding before Q/K L2Norm and V output
+                // so fast path matches PreparePackedQkvOutput numerical semantics.
+                Cast(outSlotT, currF, RoundMode::CAST_RINT, baseDim);
+                PipeBarrier<PIPE_V>();
+
+                // Pure-vector L2Norm on BF16-rounded Q/K using dead s0 as reduceTmp/normF!
                 for (int32_t headOffset = 0; headOffset < totalHeadCount;
                      headOffset += PACKED_QKV_NORM_HEADS_PER_PASS) {
                     const int32_t remainingHeads = totalHeadCount - headOffset;
@@ -824,6 +836,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
                     const int32_t qkElems = headCount * headDim;
                     LocalTensor<float> headF = currF[localOffset];
 
+                    Cast(headF, outSlotT[localOffset], RoundMode::CAST_NONE, qkElems);
+                    PipeBarrier<PIPE_V>();
+
                     Mul(s0, headF, headF, 64, headCount, reduceParams);
                     PipeBarrier<PIPE_V>();
                     MulAddDst(s0, headF[64], headF[64], 64, headCount, reduceParams);
@@ -833,24 +848,24 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
                     PipeBarrier<PIPE_V>();
                     Adds(sumF, sumF, 1.0e-6f, headCount);
                     PipeBarrier<PIPE_V>();
-                    Rsqrt(sumF, sumF, headCount);
+                    Sqrt(sumF, sumF, headCount);
                     PipeBarrier<PIPE_V>();
 
                     const uint32_t dstShape[2] = {static_cast<uint32_t>(headCount), static_cast<uint32_t>(headDim)};
                     const uint32_t srcShape[2] = {static_cast<uint32_t>(headCount), 1};
                     Broadcast<float, 2, 1, false>(s0, sumF, dstShape, srcShape);
                     PipeBarrier<PIPE_V>();
-                    Mul(headF, headF, s0, qkElems);
+                    Div(headF, headF, s0, qkElems);
+                    PipeBarrier<PIPE_V>();
+                    Cast(outSlotT[localOffset], headF, RoundMode::CAST_RINT, qkElems);
                     PipeBarrier<PIPE_V>();
                 }
 
-                const int32_t outSlot = t & 1;
-                LocalTensor<PackedQkvT> outSlotPacked = outPacked[outSlot * MAX_BLOCK_DIM];
-                if (t >= 2) {
-                    WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+                if constexpr (IsSameType<PackedQkvT, half>::value) {
+                    Cast(currF, outSlotT, RoundMode::CAST_NONE, baseDim);
+                    PipeBarrier<PIPE_V>();
+                    Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
                 }
-
-                Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
                 SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
 
                 WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);

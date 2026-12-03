@@ -1154,14 +1154,16 @@ AICORE void chunk_h_kernel(
       for (int64_t si = 0; si < seq_idx; ++si) {
         int64_t sb = static_cast<int64_t>(cu_seqlens[si]);
         int64_t se = static_cast<int64_t>(cu_seqlens[si + 1]);
-        chunk_offset += (se - sb + C - 1) / C;
+        if (se > sb) {
+          chunk_offset += (se - sb + C - 1) / C;
+        }
       }
     } else {
       bos = seq_idx * seq_len;
       slen = seq_len;
-      chunk_offset = seq_idx * ((seq_len + C - 1) / C);
+      chunk_offset = seq_idx * (seq_len > 0 ? ((seq_len + C - 1) / C) : 0);
     }
-    int64_t num_chunks = (slen + C - 1) / C;
+    int64_t num_chunks = slen > 0 ? ((slen + C - 1) / C) : 0;
     const bool emit_precomputed_qs =
         precompute_qs != 0 && C == D && H >= 8 &&
         cu_seqlens != nullptr;
@@ -1542,14 +1544,16 @@ AICORE void chunk_h_kernel(
       for (int64_t si = 0; si < seq_idx; ++si) {
         int64_t sb = static_cast<int64_t>(cu_seqlens[si]);
         int64_t se = static_cast<int64_t>(cu_seqlens[si + 1]);
-        chunk_offset += (se - sb + C - 1) / C;
+        if (se > sb) {
+          chunk_offset += (se - sb + C - 1) / C;
+        }
       }
     } else {
       bos = seq_idx * seq_len;
       slen = seq_len;
-      chunk_offset = seq_idx * ((seq_len + C - 1) / C);
+      chunk_offset = seq_idx * (seq_len > 0 ? ((seq_len + C - 1) / C) : 0);
     }
-    int64_t num_chunks = (slen + C - 1) / C;
+    int64_t num_chunks = slen > 0 ? ((slen + C - 1) / C) : 0;
     const bool emit_precomputed_qs =
         precompute_qs != 0 && C == D && H >= 8 &&
         cu_seqlens != nullptr;
@@ -1580,6 +1584,10 @@ AICORE void chunk_h_kernel(
     const int64_t ws_s_base = 2 * ws_field_span + ws_core_offset;
     const int64_t ws_kv_base = 3 * ws_field_span + ws_core_offset;
 
+    if (num_chunks <= 0 && output_final_state == 0) {
+      continue;
+    }
+
     if (carry_in_fp32 != nullptr) {
       const int64_t carry_offset = head * DD + vid * HalfC * D;
       GmShape2D carry_shape(HalfC, D);
@@ -1609,11 +1617,18 @@ AICORE void chunk_h_kernel(
               vid * HalfC * D;
 #if defined(GDN_A5_KERNEL) && \
     !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
-          for (int32_t r = 0; r < HalfC * D; r += 16) {
+          constexpr int32_t StateCacheDcciElems =
+              64 / static_cast<int32_t>(sizeof(StateCacheT));
+          for (int32_t r = 0; r < HalfC * D; r += StateCacheDcciElems) {
             dcci(static_cast<__gm__ void *>(
                      initial_state_cache + cache_offset + r),
                  SINGLE_CACHE_LINE);
           }
+          // Touch the last element so unaligned storage_offset views that span
+          // an extra 64-B cache line do not miss their trailing tail bytes.
+          dcci(static_cast<__gm__ void *>(
+                   initial_state_cache + cache_offset + HalfC * D - 1),
+               SINGLE_CACHE_LINE);
           dsb(DSB_DDR);
 #endif
 #if defined(GDN_A5_VECTOR_KERNEL)
@@ -1630,28 +1645,34 @@ AICORE void chunk_h_kernel(
             TLOAD(cache_load, cache_global);
             set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
-            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            if (num_chunks > 0) {
+              TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+              TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            }
           } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
             DynVecTile<ComputeT, HalfC, D> cache_load(HalfC, D);
             TASSIGN(cache_load, S_UB_HALF);
             TLOAD(cache_load, cache_global);
             set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            if (num_chunks > 0) {
+              TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            }
           } else {
             DynVecTile<StateCacheT, HalfC, D> cache_load(HalfC, D);
             TASSIGN(cache_load, S_UB_HALF);
             TLOAD(cache_load, cache_global);
             set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
-            TASSIGN(s_ub_cast, S_UB_HALF);
-            TCVT(s_ub, s_ub_cast, pto::RoundMode::CAST_NONE);
-            pipe_barrier(PIPE_V);
-            TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
-            pipe_barrier(PIPE_V);
-            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            if (num_chunks > 0) {
+              TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
+              TASSIGN(s_ub_cast, S_UB_HALF);
+              TCVT(s_ub, s_ub_cast, pto::RoundMode::CAST_NONE);
+              pipe_barrier(PIPE_V);
+              TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+              pipe_barrier(PIPE_V);
+              TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+            }
           }
         } else {
           TEXPANDS(s_ub, 0.0f);
@@ -1685,6 +1706,7 @@ AICORE void chunk_h_kernel(
       TEXPANDS(s_ub, 0.0f);
       TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_NONE);
     }
+    if (num_chunks > 0) {
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     {
@@ -2173,6 +2195,7 @@ AICORE void chunk_h_kernel(
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       }
     }
+    }
 
     if (output_final_state != 0) {
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -2201,9 +2224,11 @@ AICORE void chunk_h_kernel(
           GmTensor2D<StateCacheT> cache_global(final_state_cache + cache_offset,
                                                cache_shape, cache_stride);
           if constexpr (IsSameCacheT<StateCacheT, float>::value) {
-            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            if (num_chunks > 0) {
+              TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+              set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+              wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            }
             DynVecTile<float, HalfC, D> cache_store(HalfC, D);
             TASSIGN(cache_store, S_UB);
             TSTORE(cache_global, cache_store);
@@ -2212,13 +2237,15 @@ AICORE void chunk_h_kernel(
             TASSIGN(cache_store, S_UB_HALF);
             TSTORE(cache_global, cache_store);
           } else {
-            TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
-            pipe_barrier(PIPE_V);
-            TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
-            TASSIGN(s_ub_cast, S_UB_HALF);
-            TCVT(s_ub_cast, s_ub, pto::RoundMode::CAST_RINT);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            if (num_chunks > 0) {
+              TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+              pipe_barrier(PIPE_V);
+              TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
+              TASSIGN(s_ub_cast, S_UB_HALF);
+              TCVT(s_ub_cast, s_ub, pto::RoundMode::CAST_RINT);
+              set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+              wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            }
             DynVecTile<StateCacheT, HalfC, D> cache_store(HalfC, D);
             TASSIGN(cache_store, S_UB_HALF);
             TSTORE(cache_global, cache_store);
@@ -2255,17 +2282,27 @@ AICORE void chunk_h_kernel(
           const int64_t cache_offset =
               (static_cast<int64_t>(state_index) * H + head) * DD +
               vid * HalfC * D;
-          for (int32_t r = 0; r < HalfC * D; r += 16) {
+          constexpr int32_t StateCacheDcciElems =
+              64 / static_cast<int32_t>(sizeof(StateCacheT));
+          for (int32_t r = 0; r < HalfC * D; r += StateCacheDcciElems) {
             dcci(static_cast<__gm__ void *>(final_state_cache + cache_offset + r),
                  SINGLE_CACHE_LINE);
           }
+          dcci(static_cast<__gm__ void *>(
+                   final_state_cache + cache_offset + HalfC * D - 1),
+               SINGLE_CACHE_LINE);
         }
       } else {
-        for (int32_t r = 0; r < HalfC * D; r += 16) {
+        constexpr int32_t ComputeDcciElems =
+            64 / static_cast<int32_t>(sizeof(ComputeT));
+        for (int32_t r = 0; r < HalfC * D; r += ComputeDcciElems) {
           dcci(static_cast<__gm__ void *>(FS_handle + fs_offset +
                                           vid * HalfC * D + r),
                SINGLE_CACHE_LINE);
         }
+        dcci(static_cast<__gm__ void *>(
+                 FS_handle + fs_offset + vid * HalfC * D + HalfC * D - 1),
+             SINGLE_CACHE_LINE);
       }
       dsb(DSB_ALL);
 #endif

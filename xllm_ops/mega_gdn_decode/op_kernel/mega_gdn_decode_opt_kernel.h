@@ -270,6 +270,7 @@ __aicore__ inline void ComputeGates64(__ubuf__ float* decayOut,
   pipe_barrier(PIPE_V);
 
   vmax(tmp1, tmp1, betaOut, 1, 1, 1, 1, 8, 8, 8);
+  pipe_barrier(PIPE_V);
   vdiv(betaOut, ones64, tmp0, 1, 1, 1, 1, 8, 8, 8);
   pipe_barrier(PIPE_V);
 
@@ -444,6 +445,7 @@ __aicore__ inline void IssueConvStores(
   copy_ubuf_to_gm(csoBase + qOff, saveBase + 0,            0, 3, 8, srcStrideQ, static_cast<uint16_t>(convStrideBlk));
   copy_ubuf_to_gm(csoBase + kOff, saveBase + kHeadDim,     0, 3, 8, srcStrideQ, static_cast<uint16_t>(convStrideBlk));
   copy_ubuf_to_gm(csoBase + vOff, saveBase + 2 * kHeadDim, 0, 3, static_cast<uint16_t>(8 * ratio), srcStrideV, static_cast<uint16_t>(convVStrideBlk));
+  pipe_barrier(PIPE_MTE3);
 }
 
 template <bool Fla>
@@ -1456,6 +1458,7 @@ __aicore__ inline void RunMultiGrpStreamV4(
   const int32_t grpStart = (coreIdx * totalGroups) / coreNum;
   const int32_t grpCount = ((coreIdx + 1) * totalGroups) / coreNum - grpStart;
   if (grpCount <= 0) return;
+  const int32_t grpEnd = grpStart + grpCount;
 
   const int32_t convDim = (2 * NK + NV) * kHeadDim;
   const int32_t convStrideBlk = (convDim - kHeadDim) * 2 / 32;
@@ -1514,36 +1517,41 @@ __aicore__ inline void RunMultiGrpStreamV4(
   // Wait: 195072 + 256 = 195328, + 512 = 195840! Let's check exact: reuse brcNormBuf at 194048 (gateTmp0, unused after startup!)
   brcNormBuf = gateTmp0;  // 512B (gateTmp0 + gateTmp1 = 512B, 100% free after ComputeGates64!)
 
-  const int32_t totalOwnedHeads = grpCount * ratio;
-  int32_t hBi[64], hHk[64], hHv[64], hR[64];
-  {
-    int32_t curBi = grpStart / NK;
-    int32_t curHk = grpStart % NK;
-    int32_t idx = 0;
-    for (int32_t g = 0; g < grpCount; ++g) {
-      const int32_t hvBase = curHk * ratio;
-      for (int32_t r = 0; r < ratio; ++r) {
-        hBi[idx] = curBi;
-        hHk[idx] = curHk;
-        hHv[idx] = hvBase + r;
-        hR[idx]  = r;
-        ++idx;
-      }
-      ++curHk;
-      if (curHk == NK) {
-        curHk = 0;
-        ++curBi;
+  const int32_t maxGrpsPerChunk = 64 / ratio;
+  for (int32_t chunkGrpStart = grpStart; chunkGrpStart < grpEnd; chunkGrpStart += maxGrpsPerChunk) {
+    const int32_t chunkGrpEnd =
+        (chunkGrpStart + maxGrpsPerChunk < grpEnd) ? (chunkGrpStart + maxGrpsPerChunk) : grpEnd;
+    const int32_t chunkGrpCount = chunkGrpEnd - chunkGrpStart;
+    const int32_t totalOwnedHeads = chunkGrpCount * ratio;
+    int32_t hBi[64], hHk[64], hHv[64], hR[64];
+    {
+      int32_t curBi = chunkGrpStart / NK;
+      int32_t curHk = chunkGrpStart % NK;
+      int32_t idx = 0;
+      for (int32_t g = 0; g < chunkGrpCount; ++g) {
+        const int32_t hvBase = curHk * ratio;
+        for (int32_t r = 0; r < ratio; ++r) {
+          hBi[idx] = curBi;
+          hHk[idx] = curHk;
+          hHv[idx] = hvBase + r;
+          hR[idx]  = r;
+          ++idx;
+        }
+        ++curHk;
+        if (curHk == NK) {
+          curHk = 0;
+          ++curBi;
+        }
       }
     }
-  }
 
-  const int32_t b0 = hBi[0];
-  const int32_t bLast = hBi[totalOwnedHeads - 1];
-  const bool singleBatch = (b0 == bLast);
-  const int32_t hk0 = hHk[0];
-  const int32_t hv0 = hHv[0];
-  const int32_t gateCount = totalOwnedHeads < 64 ? totalOwnedHeads : 64;
-  const int32_t bSpan = bLast - b0 + 1;
+    const int32_t b0 = hBi[0];
+    const int32_t bLast = hBi[totalOwnedHeads - 1];
+    const bool singleBatch = (b0 == bLast);
+    const int32_t hk0 = hHk[0];
+    const int32_t hv0 = hHv[0];
+    const int32_t gateCount = totalOwnedHeads;
+    const int32_t bSpan = bLast - b0 + 1;
 
   copy_gm_to_ubuf_align_b32(readIdxUb,  readIdxGm  + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
   copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
@@ -1865,6 +1873,7 @@ __aicore__ inline void RunMultiGrpStreamV4(
   wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
   wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID2);
   pipe_barrier(PIPE_ALL);
+  }  // end chunkGrpStart loop
 }
 
 // ============================================================================
@@ -2059,6 +2068,7 @@ __aicore__ inline void RunSplitIndices(
       __gm__ bfloat16_t* csoPtr = convStateOutGm + static_cast<int64_t>(wConvSlot[bi]) * convStateStride + chOff;
       copy_ubuf_to_gm(csoPtr, cHist + mElems + m * kHeadDim, 0, 3, 8, ubStride, static_cast<uint16_t>(convStrideBlk));
     }
+    pipe_barrier(PIPE_MTE3);
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   }
@@ -2072,56 +2082,58 @@ __aicore__ inline void RunSplitIndices(
   const int32_t hCount = baseH + (coreIdx < extraH ? 1 : 0);
   if (hCount <= 0) return;
 
-  const int32_t safeCount = hCount < 64 ? hCount : 64;
-  copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + hStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
-  copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + hStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
+  for (int32_t hOff = 0; hOff < hCount; hOff += 64) {
+    const int32_t chunkStart = hStart + hOff;
+    const int32_t safeCount = (hCount - hOff < 64) ? (hCount - hOff) : 64;
+    copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + chunkStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
+    copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + chunkStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
 
-  int32_t vBi[64], vHv[64], vHk[64], vGrp[64], vLi[64];
-  int32_t validCount = 0;
-  for (int32_t i = 0; i < safeCount; ++i) {
-    const int32_t hid = hStart + i;
-    const int32_t bi = hid / NV;
-    const int32_t hv = hid % NV;
-    aLogGrpFp32[i] = aLogUb[hv];
-    dtGrpFp32[i]   = dtBiasUb[hv];
-    if (rSsmSlot[bi] < 0 || wSsmSlot[bi] < 0) {
-      vector_dup(reinterpret_cast<__ubuf__ float*>(defOutBf16), 0.0f, 1, 1, 1, 8, 8);
-      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
-      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
-      copy_ubuf_to_gm(outGm + static_cast<int64_t>(bi) * vWidth + static_cast<int64_t>(hv) * kHeadDim, defOutBf16, 0, 1, 8, 0, 0);
-      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
-      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+    int32_t vBi[64], vHv[64], vHk[64], vGrp[64], vLi[64];
+    int32_t validCount = 0;
+    for (int32_t i = 0; i < safeCount; ++i) {
+      const int32_t hid = chunkStart + i;
+      const int32_t bi = hid / NV;
+      const int32_t hv = hid % NV;
+      aLogGrpFp32[i] = aLogUb[hv];
+      dtGrpFp32[i]   = dtBiasUb[hv];
+      if (rSsmSlot[bi] < 0 || wSsmSlot[bi] < 0) {
+        vector_dup(reinterpret_cast<__ubuf__ float*>(defOutBf16), 0.0f, 1, 1, 1, 8, 8);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
+        copy_ubuf_to_gm(outGm + static_cast<int64_t>(bi) * vWidth + static_cast<int64_t>(hv) * kHeadDim, defOutBf16, 0, 1, 8, 0, 0);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+        continue;
+      }
+      const int32_t hk = hv / ratio;
+      vBi[validCount] = bi;
+      vHv[validCount] = hv;
+      vHk[validCount] = hk;
+      vGrp[validCount] = bi * NK + hk;
+      vLi[validCount] = i;
+      ++validCount;
+    }
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    vconv_bf162f32(aGrpFp32, aGrpBf16, 1, 1, 1, 8, 4);
+    vconv_bf162f32(bGrpFp32, bGrpBf16, 1, 1, 1, 8, 4);
+    pipe_barrier(PIPE_V);
+    ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32, gateTmp0, gateTmp1, ones64, twenty64);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+
+    if (validCount == 0) {
+      wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+      pipe_barrier(PIPE_ALL);
       continue;
     }
-    const int32_t hk = hv / ratio;
-    vBi[validCount] = bi;
-    vHv[validCount] = hv;
-    vHk[validCount] = hk;
-    vGrp[validCount] = bi * NK + hk;
-    vLi[validCount] = i;
-    ++validCount;
-  }
-  set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-  wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-  vconv_bf162f32(aGrpFp32, aGrpBf16, 1, 1, 1, 8, 4);
-  vconv_bf162f32(bGrpFp32, bGrpBf16, 1, 1, 1, 8, 4);
-  pipe_barrier(PIPE_V);
-  ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32, gateTmp0, gateTmp1, ones64, twenty64);
-  set_flag(PIPE_V, PIPE_S, EVENT_ID0);
 
-  if (validCount == 0) {
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    pipe_barrier(PIPE_ALL);
-    return;
-  }
-
-  copy_gm_to_ubuf(hBuf[0],
-                  ssmStateGm + static_cast<int64_t>(rSsmSlot[vBi[0]]) * ssmStateStride +
-                      static_cast<int64_t>(vHv[0]) * kSsmElems,
-                  0, 1, 2048, 0, 0);
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    copy_gm_to_ubuf(hBuf[0],
+                    ssmStateGm + static_cast<int64_t>(rSsmSlot[vBi[0]]) * ssmStateStride +
+                        static_cast<int64_t>(vHv[0]) * kSsmElems,
+                    0, 1, 2048, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
   wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
   float decayReg[64], betaReg[64];
@@ -2235,6 +2247,7 @@ __aicore__ inline void RunSplitIndices(
   wait_flag(PIPE_V,    PIPE_MTE2, lastEv);
   wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID6);
   pipe_barrier(PIPE_ALL);
+  }  // end hOff loop
 }
 
 
@@ -2609,6 +2622,7 @@ __aicore__ inline void RunMultiGrpLowPrec(
   const int32_t grpStart = (coreIdx * totalGroups) / coreNum;
   const int32_t grpCount = ((coreIdx + 1) * totalGroups) / coreNum - grpStart;
   if (grpCount <= 0) return;
+  const int32_t grpEnd = grpStart + grpCount;
 
   const int32_t convDim = (2 * NK + NV) * kHeadDim;
   const int32_t convStrideBlk = (convDim - kHeadDim) * 2 / 32;
@@ -2664,32 +2678,37 @@ __aicore__ inline void RunMultiGrpLowPrec(
   __ubuf__ float* sumZeroBuf     = reinterpret_cast<__ubuf__ float*>(ub + 195072);
   __ubuf__ float* brcNormBuf     = gateTmp0;
 
-  const int32_t totalOwnedHeads = grpCount * ratio;
-  int32_t hBi[64], hHk[64], hHv[64], hR[64];
-  {
-    int32_t curBi = grpStart / NK;
-    int32_t curHk = grpStart % NK;
-    int32_t idx = 0;
-    for (int32_t g = 0; g < grpCount; ++g) {
-      const int32_t hvBase = curHk * ratio;
-      for (int32_t r = 0; r < ratio; ++r) {
-        hBi[idx] = curBi;
-        hHk[idx] = curHk;
-        hHv[idx] = hvBase + r;
-        hR[idx]  = r;
-        ++idx;
+  const int32_t maxGrpsPerChunk = 64 / ratio;
+  for (int32_t chunkGrpStart = grpStart; chunkGrpStart < grpEnd; chunkGrpStart += maxGrpsPerChunk) {
+    const int32_t chunkGrpEnd =
+        (chunkGrpStart + maxGrpsPerChunk < grpEnd) ? (chunkGrpStart + maxGrpsPerChunk) : grpEnd;
+    const int32_t chunkGrpCount = chunkGrpEnd - chunkGrpStart;
+    const int32_t totalOwnedHeads = chunkGrpCount * ratio;
+    int32_t hBi[64], hHk[64], hHv[64], hR[64];
+    {
+      int32_t curBi = chunkGrpStart / NK;
+      int32_t curHk = chunkGrpStart % NK;
+      int32_t idx = 0;
+      for (int32_t g = 0; g < chunkGrpCount; ++g) {
+        const int32_t hvBase = curHk * ratio;
+        for (int32_t r = 0; r < ratio; ++r) {
+          hBi[idx] = curBi;
+          hHk[idx] = curHk;
+          hHv[idx] = hvBase + r;
+          hR[idx]  = r;
+          ++idx;
+        }
+        if (++curHk == NK) { curHk = 0; ++curBi; }
       }
-      if (++curHk == NK) { curHk = 0; ++curBi; }
     }
-  }
 
-  const int32_t b0 = hBi[0];
-  const int32_t bLast = hBi[totalOwnedHeads - 1];
-  const bool singleBatch = (b0 == bLast);
-  const int32_t hk0 = hHk[0];
-  const int32_t hv0 = hHv[0];
-  const int32_t gateCount = totalOwnedHeads < 64 ? totalOwnedHeads : 64;
-  const int32_t bSpan = bLast - b0 + 1;
+    const int32_t b0 = hBi[0];
+    const int32_t bLast = hBi[totalOwnedHeads - 1];
+    const bool singleBatch = (b0 == bLast);
+    const int32_t hk0 = hHk[0];
+    const int32_t hv0 = hHv[0];
+    const int32_t gateCount = totalOwnedHeads;
+    const int32_t bSpan = bLast - b0 + 1;
 
   copy_gm_to_ubuf_align_b32(readIdxUb,  readIdxGm  + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
   copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
@@ -2901,6 +2920,7 @@ __aicore__ inline void RunMultiGrpLowPrec(
   wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
   wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID2);
   pipe_barrier(PIPE_ALL);
+  }  // end chunkGrpStart loop
 }
 
 template <bool Fla, typename StateT>
@@ -3091,6 +3111,7 @@ __aicore__ inline void RunSplitIndicesLowPrec(
       __gm__ bfloat16_t* csoPtr = convStateOutGm + static_cast<int64_t>(wConvSlot[bi]) * convStateStride + chOff;
       copy_ubuf_to_gm(csoPtr, cHist + mElems + m * kHeadDim, 0, 3, 8, ubStride, static_cast<uint16_t>(convStrideBlk));
     }
+    pipe_barrier(PIPE_MTE3);
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   }
@@ -3104,56 +3125,58 @@ __aicore__ inline void RunSplitIndicesLowPrec(
   const int32_t hCount = baseH + (coreIdx < extraH ? 1 : 0);
   if (hCount <= 0) return;
 
-  const int32_t safeCount = hCount < 64 ? hCount : 64;
-  copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + hStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
-  copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + hStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
+  for (int32_t hOff = 0; hOff < hCount; hOff += 64) {
+    const int32_t chunkStart = hStart + hOff;
+    const int32_t safeCount = (hCount - hOff < 64) ? (hCount - hOff) : 64;
+    copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + chunkStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
+    copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + chunkStart, 0, 1, static_cast<uint32_t>(safeCount * 2), 0, 0, 0, 0);
 
-  int32_t vBi[64], vHv[64], vHk[64], vGrp[64], vLi[64];
-  int32_t validCount = 0;
-  for (int32_t i = 0; i < safeCount; ++i) {
-    const int32_t hid = hStart + i;
-    const int32_t bi = hid / NV;
-    const int32_t hv = hid % NV;
-    aLogGrpFp32[i] = aLogUb[hv];
-    dtGrpFp32[i]   = dtBiasUb[hv];
-    if (rSsmSlot[bi] < 0 || wSsmSlot[bi] < 0) {
-      vector_dup(reinterpret_cast<__ubuf__ float*>(defOutBf16), 0.0f, 1, 1, 1, 8, 8);
-      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
-      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
-      copy_ubuf_to_gm(outGm + static_cast<int64_t>(bi) * vWidth + static_cast<int64_t>(hv) * kHeadDim, defOutBf16, 0, 1, 8, 0, 0);
-      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
-      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+    int32_t vBi[64], vHv[64], vHk[64], vGrp[64], vLi[64];
+    int32_t validCount = 0;
+    for (int32_t i = 0; i < safeCount; ++i) {
+      const int32_t hid = chunkStart + i;
+      const int32_t bi = hid / NV;
+      const int32_t hv = hid % NV;
+      aLogGrpFp32[i] = aLogUb[hv];
+      dtGrpFp32[i]   = dtBiasUb[hv];
+      if (rSsmSlot[bi] < 0 || wSsmSlot[bi] < 0) {
+        vector_dup(reinterpret_cast<__ubuf__ float*>(defOutBf16), 0.0f, 1, 1, 1, 8, 8);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
+        copy_ubuf_to_gm(outGm + static_cast<int64_t>(bi) * vWidth + static_cast<int64_t>(hv) * kHeadDim, defOutBf16, 0, 1, 8, 0, 0);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
+        continue;
+      }
+      const int32_t hk = hv / ratio;
+      vBi[validCount] = bi;
+      vHv[validCount] = hv;
+      vHk[validCount] = hk;
+      vGrp[validCount] = bi * NK + hk;
+      vLi[validCount] = i;
+      ++validCount;
+    }
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    vconv_bf162f32(aGrpFp32, aGrpBf16, 1, 1, 1, 8, 4);
+    vconv_bf162f32(bGrpFp32, bGrpBf16, 1, 1, 1, 8, 4);
+    pipe_barrier(PIPE_V);
+    ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32, gateTmp0, gateTmp1, ones64, twenty64);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+
+    if (validCount == 0) {
+      wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+      pipe_barrier(PIPE_ALL);
       continue;
     }
-    const int32_t hk = hv / ratio;
-    vBi[validCount] = bi;
-    vHv[validCount] = hv;
-    vHk[validCount] = hk;
-    vGrp[validCount] = bi * NK + hk;
-    vLi[validCount] = i;
-    ++validCount;
-  }
-  set_flag(PIPE_S, PIPE_V, EVENT_ID0);
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-  wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-  vconv_bf162f32(aGrpFp32, aGrpBf16, 1, 1, 1, 8, 4);
-  vconv_bf162f32(bGrpFp32, bGrpBf16, 1, 1, 1, 8, 4);
-  pipe_barrier(PIPE_V);
-  ComputeGates64(decayUb, betaUb, aGrpFp32, bGrpFp32, aLogGrpFp32, dtGrpFp32, gateTmp0, gateTmp1, ones64, twenty64);
-  set_flag(PIPE_V, PIPE_S, EVENT_ID0);
 
-  if (validCount == 0) {
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    pipe_barrier(PIPE_ALL);
-    return;
-  }
-
-  copy_gm_to_ubuf(in16,
-                  ssmStateGm + static_cast<int64_t>(rSsmSlot[vBi[0]]) * ssmStateStride +
-                      static_cast<int64_t>(vHv[0]) * kSsmElems,
-                  0, 1, 1024, 0, 0);
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    copy_gm_to_ubuf(in16,
+                    ssmStateGm + static_cast<int64_t>(rSsmSlot[vBi[0]]) * ssmStateStride +
+                        static_cast<int64_t>(vHv[0]) * kSsmElems,
+                    0, 1, 1024, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
   wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
   float decayReg[64], betaReg[64];
@@ -3258,6 +3281,7 @@ __aicore__ inline void RunSplitIndicesLowPrec(
   wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
   wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID6);
   pipe_barrier(PIPE_ALL);
+  }  // end hOff loop
 }
 
 }  // namespace mega_gdn_opt

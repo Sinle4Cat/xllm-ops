@@ -548,6 +548,7 @@ __aicore__ inline void RunPagedFusedQkGroup(
     copy_gm_to_ubuf(qkvDst + kHeadDim,     qkvBase + kOff, 0, static_cast<uint16_t>(qLen), 8, convStrideBlk, ubStrideQ);
     copy_gm_to_ubuf(qkvDst + 2 * kHeadDim, qkvBase + vOff, 0, static_cast<uint16_t>(qLen), static_cast<uint16_t>(8 * ratio), convVStrideBlk, ubStrideV);
 
+    pipe_barrier(PIPE_MTE2);
     set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
 
@@ -559,6 +560,7 @@ __aicore__ inline void RunPagedFusedQkGroup(
     copy_ubuf_to_gm(csWriteBase + qOff, csSrc + 0,            0, csWriteRows, 8, ubStrideQ, convStrideBlk);
     copy_ubuf_to_gm(csWriteBase + kOff, csSrc + kHeadDim,     0, csWriteRows, 8, ubStrideQ, convStrideBlk);
     copy_ubuf_to_gm(csWriteBase + vOff, csSrc + 2 * kHeadDim, 0, csWriteRows, static_cast<uint16_t>(8 * ratio), ubStrideV, convVStrideBlk);
+    pipe_barrier(PIPE_MTE3);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
 
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
@@ -814,6 +816,7 @@ __aicore__ inline void RunPagedHeadBalanced(
         copy_gm_to_ubuf(convInBf16 + 3 * rowElems,
                         qkvGm + static_cast<int64_t>(qStart) * convDim + chOff,
                         0, static_cast<uint16_t>(qLen), lenBlk, gmGapBlk, 0);
+        pipe_barrier(PIPE_MTE2);
         set_flag(PIPE_MTE2, PIPE_MTE3, ev);
         set_flag(PIPE_MTE2, PIPE_V,    ev);
 
@@ -851,6 +854,7 @@ __aicore__ inline void RunPagedHeadBalanced(
         copy_ubuf_to_gm(convOutGm + static_cast<int64_t>(qStart) * convDim + chOff,
                         convOutBf16, 0, static_cast<uint16_t>(qLen), lenBlk, 0, gmGapBlk);
         if (idx + T < cEnd) {
+          pipe_barrier(PIPE_MTE3);
           set_flag(PIPE_MTE3, PIPE_MTE2, ev);
           set_flag(PIPE_MTE3, PIPE_V,    ev);
           slotPending[pp] = true;
@@ -877,7 +881,6 @@ __aicore__ inline void RunPagedHeadBalanced(
 
       const int32_t maxT = (Q <= 4) ? 4 : ((Q <= 8) ? 2 : 1);
       int32_t idx = cStart;
-      bool prevStorePending = false;
       while (idx < cEnd) {
         const int32_t ab = idx / convTileCount;
         const int32_t tile0 = idx % convTileCount;
@@ -894,11 +897,6 @@ __aicore__ inline void RunPagedHeadBalanced(
         const uint16_t lenBlk = static_cast<uint16_t>(T * 8);
         const uint16_t gmGapBlk = static_cast<uint16_t>((convDim - T * kHeadDim) / 16);
 
-        if (prevStorePending) {
-          wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
-          prevStorePending = false;
-        }
-
         copy_gm_to_ubuf(convWBf16, convWGm + chOff, 0, 4, lenBlk, gmGapBlk, 0);
         copy_gm_to_ubuf(convInBf16,
                         convStateGm + static_cast<int64_t>(cSlot) * convSlotStride +
@@ -907,6 +905,7 @@ __aicore__ inline void RunPagedHeadBalanced(
         copy_gm_to_ubuf(convInBf16 + 3 * rowElems,
                         qkvGm + static_cast<int64_t>(qStart) * convDim + chOff,
                         0, static_cast<uint16_t>(qLen), lenBlk, gmGapBlk, 0);
+        pipe_barrier(PIPE_MTE2);
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
 
@@ -943,14 +942,12 @@ __aicore__ inline void RunPagedHeadBalanced(
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
         copy_ubuf_to_gm(convOutGm + static_cast<int64_t>(qStart) * convDim + chOff,
                         convOutBf16, 0, static_cast<uint16_t>(qLen), lenBlk, 0, gmGapBlk);
-        if (idx + T < cEnd) {
-          set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
-          prevStorePending = true;
-        }
+        pipe_barrier(PIPE_MTE3);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
         idx += T;
-      }
-      if (prevStorePending) {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
       }
     }
   }
@@ -967,6 +964,9 @@ __aicore__ inline void RunPagedHeadBalanced(
   }
 
   constexpr int32_t kMaxHeadsPerCore = 64;
+  for (int32_t chunkStart = hStart; chunkStart < hEnd; chunkStart += kMaxHeadsPerCore) {
+  const int32_t chunkEnd =
+      (chunkStart + kMaxHeadsPerCore < hEnd) ? (chunkStart + kMaxHeadsPerCore) : hEnd;
   int32_t vBi[kMaxHeadsPerCore];
   int32_t vHv[kMaxHeadsPerCore];
   int32_t vHk[kMaxHeadsPerCore];
@@ -977,7 +977,7 @@ __aicore__ inline void RunPagedHeadBalanced(
   int32_t validCount = 0;
   int32_t totalGateElems = 0;
 
-  for (int32_t hIdx = hStart; hIdx < hEnd; ++hIdx) {
+  for (int32_t hIdx = chunkStart; hIdx < chunkEnd; ++hIdx) {
     const int32_t ab     = hIdx / NV;
     const int32_t hv     = hIdx % NV;
     const int32_t bIdx   = activeBi[ab];
@@ -996,7 +996,7 @@ __aicore__ inline void RunPagedHeadBalanced(
   }
   if (validCount == 0) {
     pipe_barrier(PIPE_ALL);
-    return;
+    continue;
   }
 
   // Prefetch Head 0 H_init into hBuf0 immediately!
@@ -1167,7 +1167,7 @@ __aicore__ inline void RunPagedHeadBalanced(
     if (mte3ToMte2[0]) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     if (mte3ToMte2[1]) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
     pipe_barrier(PIPE_ALL);
-    return;
+    continue;
   }
 
   // General dynamic-Q Phase 2
@@ -1288,6 +1288,7 @@ __aicore__ inline void RunPagedHeadBalanced(
   if (mte3ToMte2[0]) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   if (mte3ToMte2[1]) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
   pipe_barrier(PIPE_ALL);
+  }  // chunkStart
 }
 
 }  // namespace mega_gdn_paged_opt

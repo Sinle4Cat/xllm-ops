@@ -390,7 +390,31 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   tiling.set_checkpoint_stride(static_cast<uint32_t>(checkpoint_stride64));
   tiling.set_total_tokens(tokens);
   tiling.set_ffts_addr(ffts_addr);
+  tiling.set_conv_slot_stride(0);
+  tiling.set_ssm_slot_stride(0);
+  tiling.set_global_null(0);
 
+  const auto* ssm_cache_desc = context->GetInputDesc(SSM_CACHE_INDEX);
+  const auto* ssm_cache_out_desc = context->GetOutputDesc(2);
+  if (ssm_cache_desc == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const ge::DataType ssm_cache_dtype = ssm_cache_desc->GetDataType();
+  if (ssm_cache_out_desc != nullptr &&
+      ssm_cache_out_desc->GetDataType() != ssm_cache_dtype) {
+    return ge::GRAPH_FAILED;
+  }
+  uint64_t state_tiling_key = 100;
+  if (ssm_cache_dtype == ge::DT_FLOAT) {
+    state_tiling_key = 100;
+  } else if (ssm_cache_dtype == ge::DT_FLOAT16) {
+    state_tiling_key = 101;
+  } else if (ssm_cache_dtype == ge::DT_BF16) {
+    state_tiling_key = 102;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+  context->SetTilingKey(state_tiling_key);
   context->SetBlockDim(block_dim);
   if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
     return ge::GRAPH_FAILED;

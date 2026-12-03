@@ -405,9 +405,11 @@ __aicore__ inline void UnpackState16KInPlace(__ubuf__ float* hBuf, __ubuf__ floa
     // 3) Convert upper 8192 StateT from accBuf -> hBuf[8192..16384) (100% disjoint!)
     if constexpr (IsSameType<StateT, bfloat16_t>::value) {
       vconv_bf162f32(hBuf,        src16,                                     128, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
       vconv_bf162f32(hBuf + 8192, reinterpret_cast<__ubuf__ bfloat16_t*>(accBuf), 128, 1, 1, 8, 4);
     } else {
       vconv_f162f32(hBuf,        src16,                                     128, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
       vconv_f162f32(hBuf + 8192, reinterpret_cast<__ubuf__ half*>(accBuf),  128, 1, 1, 8, 4);
     }
     pipe_barrier(PIPE_V);
@@ -942,6 +944,7 @@ __aicore__ inline void RunFusedQkGroup(
       // Multi-batch or single-group upfront Conv1d
       bool firstHPrefetched = false;
       bool zeroOutPending = false;
+      bool prevConvPending = false;
       for (int32_t gi = 0; gi < numGroups; ++gi) {
         const int32_t g = gStart + gi;
         const int32_t bIdx = g / NK;
@@ -998,9 +1001,10 @@ __aicore__ inline void RunFusedQkGroup(
         const int32_t kOff = (NK + hk) * kHeadDim;
         const int32_t vOff = (2 * NK + hv0) * kHeadDim;
 
-        if (gi > 0) {
+        if (prevConvPending) {
           wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
           wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID3);
+          prevConvPending = false;
         }
 
         copy_gm_to_ubuf(convWBf16 + 0,            convWGm + qOff, 0, 4, 8, convStrideBlk, ubStrideQ);
@@ -1077,6 +1081,7 @@ __aicore__ inline void RunFusedQkGroup(
           copy_ubuf_to_gm(coBase + qOff, convOutBf16 + 0,            0, static_cast<uint16_t>(cs), 8, ubStrideQ, convStrideBlk);
           copy_ubuf_to_gm(coBase + kOff, convOutBf16 + kHeadDim,     0, static_cast<uint16_t>(cs), 8, ubStrideQ, convStrideBlk);
           copy_ubuf_to_gm(coBase + vOff, convOutBf16 + 2 * kHeadDim, 0, static_cast<uint16_t>(cs), static_cast<uint16_t>(8 * ratio), ubStrideV, convVStrideBlk);
+          pipe_barrier(PIPE_MTE3);
           set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
 
           for (int32_t ct = 0; ct < cs; ++ct) {
@@ -1094,9 +1099,15 @@ __aicore__ inline void RunFusedQkGroup(
 
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
         if (gi + 1 < numGroups) {
+          pipe_barrier(PIPE_MTE3);
           set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
           set_flag(PIPE_V, PIPE_MTE2, EVENT_ID3);
+          prevConvPending = true;
         }
+      }
+      if (prevConvPending) {
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID3);
       }
       if (zeroOutPending) {
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
@@ -1349,6 +1360,7 @@ __aicore__ inline void RunFusedQkGroup(
       copy_ubuf_to_gm(coBase + qOff, convOutBf16 + 0,            0, static_cast<uint16_t>(cs), 8, ubStrideQ, convStrideBlk);
       copy_ubuf_to_gm(coBase + kOff, convOutBf16 + kHeadDim,     0, static_cast<uint16_t>(cs), 8, ubStrideQ, convStrideBlk);
       copy_ubuf_to_gm(coBase + vOff, convOutBf16 + 2 * kHeadDim, 0, static_cast<uint16_t>(cs), static_cast<uint16_t>(8 * ratio), ubStrideV, convVStrideBlk);
+      pipe_barrier(PIPE_MTE3);
       set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
 
       for (int32_t ct = 0; ct < cs; ++ct) {
@@ -1459,6 +1471,14 @@ __aicore__ inline void RunFusedQkGroup(
     }
   }
 
+  if (hBufHasPendingMte3[0]) {
+    if constexpr (IsSameType<StateT, float>::value) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+  }
+  if (hBufHasPendingMte3[1]) {
+    if constexpr (IsSameType<StateT, float>::value) wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+  }
   if (outStorePending) {
     wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
   }
@@ -1574,6 +1594,7 @@ __aicore__ inline void RunHeadBalanced(
         copy_gm_to_ubuf(convInBf16 + 3 * rowElems,
                         qkvGm + static_cast<int64_t>(bIdx) * 4 * convDim + chOff,
                         0, 4, lenBlk, gmGapBlk, 0);
+        pipe_barrier(PIPE_MTE2);
         if (pp == 0) {
           set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
           set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID0);
@@ -1630,6 +1651,9 @@ __aicore__ inline void RunHeadBalanced(
         copy_ubuf_to_gm(convOutGm + static_cast<int64_t>(bIdx) * 4 * convDim + chOff,
                         convOutBf16, 0, 4, lenBlk, 0, gmGapBlk);
         if (idx + T < cEnd) {
+          // Ensure both convStateOut and convOut MTE3 stores finish reading UB
+          // before the next iteration reloads/overwrites this ping-pong slot.
+          pipe_barrier(PIPE_MTE3);
           if (pp == 0) {
             set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
             set_flag(PIPE_MTE3, PIPE_V,    EVENT_ID0);
@@ -1661,7 +1685,6 @@ __aicore__ inline void RunHeadBalanced(
 
       const int32_t maxT = (S <= 4) ? 4 : ((S <= 8) ? 2 : 1);
       int32_t idx = cStart;
-      bool prevStorePending = false;
       while (idx < cEnd) {
         const int32_t bIdx = idx / convTileCount;
         const int32_t tile0 = idx % convTileCount;
@@ -1681,11 +1704,6 @@ __aicore__ inline void RunHeadBalanced(
         const uint16_t lenBlk = static_cast<uint16_t>(T * 8);
         const uint16_t gmGapBlk = static_cast<uint16_t>((convDim - T * kHeadDim) / 16);
 
-        if (prevStorePending) {
-          wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
-          prevStorePending = false;
-        }
-
         copy_gm_to_ubuf(convWBf16, convWGm + chOff, 0, 4, lenBlk, gmGapBlk, 0);
         copy_gm_to_ubuf(convInBf16,
                         convStateGm + static_cast<int64_t>(rSlot) * convStateStride +
@@ -1694,6 +1712,7 @@ __aicore__ inline void RunHeadBalanced(
         copy_gm_to_ubuf(convInBf16 + 3 * rowElems,
                         qkvGm + static_cast<int64_t>(bIdx) * S * convDim + chOff,
                         0, static_cast<uint16_t>(S), lenBlk, gmGapBlk, 0);
+        pipe_barrier(PIPE_MTE2);
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
 
@@ -1731,10 +1750,13 @@ __aicore__ inline void RunHeadBalanced(
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
         copy_ubuf_to_gm(convOutGm + static_cast<int64_t>(bIdx) * S * convDim + chOff,
                         convOutBf16, 0, static_cast<uint16_t>(S), lenBlk, 0, gmGapBlk);
-        if (idx + T < cEnd) {
-          set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
-          prevStorePending = true;
-        }
+        // Ensure both convStateOut (convInBf16) and convOut (convOutBf16) MTE3
+        // stores finish reading UB before the next iteration reloads/overwrites UB.
+        pipe_barrier(PIPE_MTE3);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
         idx += T;
       }
     }
@@ -1753,48 +1775,51 @@ __aicore__ inline void RunHeadBalanced(
   }
 
   constexpr int32_t kMaxHeadsPerCore = 64;
-  int32_t vBi[kMaxHeadsPerCore];
-  int32_t vHv[kMaxHeadsPerCore];
-  int32_t vHk[kMaxHeadsPerCore];
-  int64_t vReadCp[kMaxHeadsPerCore];
-  int64_t vWriteCp[kMaxHeadsPerCore];
-  int32_t validCount = 0;
+  for (int32_t chunkStart = hStart; chunkStart < hEnd; chunkStart += kMaxHeadsPerCore) {
+    const int32_t chunkEnd =
+        (chunkStart + kMaxHeadsPerCore < hEnd) ? (chunkStart + kMaxHeadsPerCore) : hEnd;
+    int32_t vBi[kMaxHeadsPerCore];
+    int32_t vHv[kMaxHeadsPerCore];
+    int32_t vHk[kMaxHeadsPerCore];
+    int64_t vReadCp[kMaxHeadsPerCore];
+    int64_t vWriteCp[kMaxHeadsPerCore];
+    int32_t validCount = 0;
 
-  bool zeroStorePending = false;
-  for (int32_t hIdx = hStart; hIdx < hEnd; ++hIdx) {
-    const int32_t bIdx = hIdx / NV;
-    const int32_t hv = hIdx % NV;
-    const int32_t rSsm = readIdxGm[bIdx * stateIdxWidth + stateIdxWidth - 1];
-    const int32_t wSsm = writeIdxGm[bIdx * stateIdxWidth + stateIdxWidth - 1];
-    if (rSsm < 0 || wSsm < 0) {
-      auto* outCache = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbOutCache);
-      if (!zeroStorePending) {
-        vector_dup(reinterpret_cast<__ubuf__ uint16_t*>(outCache),
-                   static_cast<uint16_t>(0), static_cast<uint8_t>(S), 1, 1, 8, 8);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        zeroStorePending = true;
+    bool zeroStorePending = false;
+    for (int32_t hIdx = chunkStart; hIdx < chunkEnd; ++hIdx) {
+      const int32_t bIdx = hIdx / NV;
+      const int32_t hv = hIdx % NV;
+      const int32_t rSsm = readIdxGm[bIdx * stateIdxWidth + stateIdxWidth - 1];
+      const int32_t wSsm = writeIdxGm[bIdx * stateIdxWidth + stateIdxWidth - 1];
+      if (rSsm < 0 || wSsm < 0) {
+        auto* outCache = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbOutCache);
+        if (!zeroStorePending) {
+          vector_dup(reinterpret_cast<__ubuf__ uint16_t*>(outCache),
+                     static_cast<uint16_t>(0), static_cast<uint8_t>(S), 1, 1, 8, 8);
+          set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+          wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+          zeroStorePending = true;
+        }
+        copy_ubuf_to_gm(outGm + static_cast<int64_t>(bIdx) * S * vWidth + hv * kHeadDim,
+                        outCache, 0, static_cast<uint16_t>(S), 8, 0, zOutStrideBlk);
+        continue;
       }
-      copy_ubuf_to_gm(outGm + static_cast<int64_t>(bIdx) * S * vWidth + hv * kHeadDim,
-                      outCache, 0, static_cast<uint16_t>(S), 8, 0, zOutStrideBlk);
+      const int32_t accepted = acceptedGm[bIdx];
+      vBi[validCount] = bIdx;
+      vHv[validCount] = hv;
+      vHk[validCount] = hv / ratio;
+      vReadCp[validCount]  = static_cast<int64_t>(rSsm) * ssmSlotScale + (accepted - 1);
+      vWriteCp[validCount] = static_cast<int64_t>(wSsm) * ssmSlotScale;
+      ++validCount;
+    }
+    if (zeroStorePending) {
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    }
+    if (validCount == 0) {
+      pipe_barrier(PIPE_ALL);
       continue;
     }
-    const int32_t accepted = acceptedGm[bIdx];
-    vBi[validCount] = bIdx;
-    vHv[validCount] = hv;
-    vHk[validCount] = hv / ratio;
-    vReadCp[validCount]  = static_cast<int64_t>(rSsm) * ssmSlotScale + (accepted - 1);
-    vWriteCp[validCount] = static_cast<int64_t>(wSsm) * ssmSlotScale;
-    ++validCount;
-  }
-  if (zeroStorePending) {
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-  }
-  if (validCount == 0) {
-    pipe_barrier(PIPE_ALL);
-    return;
-  }
 
   // Prefetch Head 0 H_init into hBuf0 immediately!
   LoadState16K<StateT>(reinterpret_cast<__ubuf__ float*>(kUbH0),
@@ -1941,7 +1966,7 @@ __aicore__ inline void RunHeadBalanced(
       wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
     }
     pipe_barrier(PIPE_ALL);
-    return;
+    continue;
   }
 
   // General dynamic-S Phase 2
@@ -2053,6 +2078,7 @@ __aicore__ inline void RunHeadBalanced(
     wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
   }
   pipe_barrier(PIPE_ALL);
+  }  // end chunkStart loop
 }
 
 }  // namespace mega_gdn_mtp_opt
