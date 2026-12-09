@@ -274,6 +274,8 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
     const uint64_t heads = num_heads;
     const uint64_t key_heads = num_key_heads;
     const uint64_t matrices = tiling_data.num_matrices;
+    const auto *cu_seqlens_gm =
+        reinterpret_cast<const __gm__ int32_t *>(cu_seqlens_ptr);
     const bool use_stream_windows =
 #if defined(GDN_PREFILL_ARCH_A5)
         false;
@@ -282,6 +284,12 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
 #endif
     const uint64_t eff_tokens =
         use_stream_windows ? kA2A3StreamWindowTokens : tokens;
+    if (!qwen35_e2e_pto::IsValidVarlenCuSeqlensSchedule(
+            cu_seqlens_gm, static_cast<int64_t>(batch_size), total_tokens,
+            num_heads, tiling_data.num_matrices,
+            static_cast<uint32_t>(kChunkSize), eff_tokens)) {
+        return;
+    }
     const uint64_t eff_matrices =
         use_stream_windows ? ((kA2A3StreamWindowTokens / kChunkSize) * heads)
                            : matrices;
@@ -355,9 +363,15 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
             minus_identity_compute_ptr),
         static_cast<int64_t>(kChunkSize * kChunkSize));
 
+    const uint64_t loop_start =
+        use_stream_windows ? static_cast<uint64_t>(cu_seqlens_gm[0]) : 0;
+    const uint64_t loop_end =
+        use_stream_windows ? static_cast<uint64_t>(cu_seqlens_gm[1]) : tokens;
+    const uint64_t active_tokens = loop_end - loop_start;
+
 #if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
     if (use_stream_windows && get_block_idx() == 0 && get_subblockid() == 0) {
-        const uint64_t rem_tokens = tokens % kA2A3StreamWindowTokens;
+        const uint64_t rem_tokens = active_tokens % kA2A3StreamWindowTokens;
         const int32_t last_win_tokens = static_cast<int32_t>(
             rem_tokens == 0 ? kA2A3StreamWindowTokens : rem_tokens);
         AscendC::GlobalTensor<int32_t> cu_gm;
@@ -389,11 +403,13 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
             ? (tiling_data.vector_task_count / tiling_data.base_dim_count)
             : 1u;
 
-    for (uint64_t tok_start = 0; tok_start < tokens; tok_start += eff_tokens) {
+    for (uint64_t tok_start = loop_start; tok_start < loop_end;
+         tok_start += eff_tokens) {
         const uint64_t win_tokens =
-            (tokens - tok_start < eff_tokens) ? (tokens - tok_start) : eff_tokens;
-        const bool is_first_win = (tok_start == 0);
-        const bool is_last_win = (tok_start + win_tokens >= tokens);
+            (loop_end - tok_start < eff_tokens) ? (loop_end - tok_start)
+                                                : eff_tokens;
+        const bool is_first_win = (tok_start == loop_start);
+        const bool is_last_win = (tok_start + win_tokens >= loop_end);
         const uint64_t win_chunks = (win_tokens + kChunkSize - 1) / kChunkSize;
         const uint64_t win_matrices =
             use_stream_windows ? (win_chunks * heads) : matrices;
@@ -482,7 +498,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 : nullptr;
 
         if (TILING_KEY_IS(101)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, half>(
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, half, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
                 win_norm_output_ptr, g_sum_ptr,
@@ -501,7 +517,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 carry_in_fp32, carry_out_fp32,
                 tiling_data.ssm_slot_stride, tiling_data.global_null);
         } else if (TILING_KEY_IS(102)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, bfloat16_t>(
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, bfloat16_t, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
                 win_norm_output_ptr, g_sum_ptr,
@@ -520,7 +536,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 carry_in_fp32, carry_out_fp32,
                 tiling_data.ssm_slot_stride, tiling_data.global_null);
         } else if (TILING_KEY_IS(100)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, float>(
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, float, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
                 win_norm_output_ptr, g_sum_ptr,

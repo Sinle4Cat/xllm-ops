@@ -889,3 +889,201 @@ def test_mega_gdn_prefill_op_mtp4_state_carry_1024_to_801():
         WRITE_SLOT * checkpoint_stride,
         prior_write_state_indices=(READ_SLOT * checkpoint_stride,),
     )
+
+
+def test_mega_gdn_prefill_op_rejects_mismatched_num_matrices_and_malformed_cu_seqlens():
+    value_heads = 8
+    key_heads = 4
+    device = torch.device("npu:0")
+    torch_npu.npu.set_device(device)
+
+    # A) Host tiling rejection when num_matrices exceeds tight upper bound for (tokens=256, B=1)
+    cpu_small = _make_cpu_inputs(value_heads, key_heads, tokens=256)
+    dev_small = _to_device(cpu_small, device)
+    const_small = _make_constants(device, tokens=256)
+    with pytest.raises(RuntimeError):
+        custom_ops_lib.mega_gdn_prefill_op(
+            dev_small["mixed_qkv"],
+            dev_small["b"],
+            dev_small["a"],
+            dev_small["z"],
+            dev_small["conv_weight"],
+            dev_small["conv_state"],
+            dev_small["a_log"],
+            dev_small["dt_bias"],
+            dev_small["conv_state_read_indices"],
+            dev_small["conv_state_write_indices"],
+            dev_small["ssm_state_read_indices"],
+            dev_small["ssm_state_write_indices"],
+            dev_small["ssm_state"],
+            const_small["mask_lower"],
+            const_small["mask_full"],
+            const_small["minus_identity"],
+            const_small["cu_seqlens"],
+            dev_small["norm_weight"],
+            16 * value_heads,
+        )
+
+    # B) Kernel runtime defense when tokens=2048 (max_chunks=16 passes shape-only tiling)
+    #    but runtime cu_seqlens=[0, 64] only covers 1 chunk or is negative / out-of-range.
+    cpu_inputs = _make_cpu_inputs(
+        value_heads, key_heads, state_mode="out_of_place", seq_lens=(1024, 1024)
+    )
+    constants = _make_constants(device, tokens=2048, seq_lens=(1024, 1024))
+    clean_ref = _run_e2e(_to_device(cpu_inputs, device), constants)
+    torch_npu.npu.synchronize()
+    assert torch.isfinite(clean_ref["out"].float()).all()
+    assert torch.count_nonzero(clean_ref["out"]).item() > 0
+
+    tensors = _to_device(cpu_inputs, device)
+    conv_before = tensors["conv_state"].clone()
+    ssm_before = tensors["ssm_state"].clone()
+
+    cu_backing = torch.tensor(
+        [0, 32, 64] + [64 + 128 * i for i in range(1, 20)],
+        dtype=torch.int32,
+        device=device,
+    )
+    for bad_cu in (
+        cu_backing[:3],  # [0, 32, 64] -> 2 chunks vs 16*value_heads matrices
+        torch.tensor([0, 1280, 640], dtype=torch.int32, device=device),  # non-monotonic
+        torch.tensor([-32, 1024, 2048], dtype=torch.int32, device=device),  # negative
+        torch.tensor([0, 1024, 4096], dtype=torch.int32, device=device),  # > total_tokens
+    ):
+        custom_ops_lib.mega_gdn_prefill_op(
+            tensors["mixed_qkv"],
+            tensors["b"],
+            tensors["a"],
+            tensors["z"],
+            tensors["conv_weight"],
+            tensors["conv_state"],
+            tensors["a_log"],
+            tensors["dt_bias"],
+            tensors["conv_state_read_indices"],
+            tensors["conv_state_write_indices"],
+            tensors["ssm_state_read_indices"],
+            tensors["ssm_state_write_indices"],
+            tensors["ssm_state"],
+            constants["mask_lower"],
+            constants["mask_full"],
+            constants["minus_identity"],
+            bad_cu,
+            tensors["norm_weight"],
+            16 * value_heads,
+        )
+        torch_npu.npu.synchronize()
+        assert torch.equal(tensors["conv_state"], conv_before)
+        assert torch.equal(tensors["ssm_state"], ssm_before)
+
+    # C) Subsequent valid run must match clean reference bit-for-bit
+    e2e = _run_e2e(tensors, constants)
+    torch_npu.npu.synchronize()
+    assert torch.equal(e2e["out"], clean_ref["out"])
+    assert torch.equal(e2e["conv_state"], clean_ref["conv_state"])
+    assert torch.equal(e2e["ssm_state"], clean_ref["ssm_state"])
+
+
+def test_mega_gdn_prefill_op_long_padded_stream_window():
+    """Verify A2/A3 single-sequence padded buffer crossing kA2A3StreamWindowTokens (8192)."""
+    value_heads = 4
+    key_heads = 2
+    active_tokens = 8320  # 65 chunks > 8192 window threshold
+    padded_tokens = 8448
+    device = torch.device("npu:0")
+    torch_npu.npu.set_device(device)
+
+    cpu_padded = _make_cpu_inputs(value_heads, key_heads, tokens=padded_tokens, state_mode="out_of_place")
+    dev_padded = _to_device(cpu_padded, device)
+    const_padded = _make_constants(device, tokens=padded_tokens)
+    const_padded["cu_seqlens"] = torch.tensor([0, active_tokens], dtype=torch.int32, device=device)
+    const_padded["seq_lens"] = (active_tokens,)
+
+    out_padded = _run_e2e(dev_padded, const_padded)
+    torch_npu.npu.synchronize()
+
+    # Compare against unpadded active_tokens run with identical active prefix inputs
+    cpu_unpadded = dict(cpu_padded)
+    for key in ("mixed_qkv", "b", "a", "z"):
+        cpu_unpadded[key] = cpu_padded[key][:active_tokens].clone()
+    dev_unpadded = _to_device(cpu_unpadded, device)
+    const_unpadded = _make_constants(device, tokens=active_tokens)
+    out_unpadded = _run_e2e(dev_unpadded, const_unpadded)
+    torch_npu.npu.synchronize()
+
+    assert torch.equal(out_padded["out"][:active_tokens], out_unpadded["out"])
+    assert torch.equal(out_padded["conv_state"], out_unpadded["conv_state"])
+    assert torch.equal(out_padded["ssm_state"], out_unpadded["ssm_state"])
+
+
+def test_mega_gdn_prefill_op_npugraph_replay_tampering_and_recovery():
+    if not hasattr(torch_npu.npu, "NPUGraph"):
+        pytest.skip("torch_npu.npu.NPUGraph is unavailable")
+    value_heads = 8
+    key_heads = 4
+    device = torch.device("npu:0")
+    torch_npu.npu.set_device(device)
+
+    cpu_inputs = _make_cpu_inputs(
+        value_heads, key_heads, state_mode="out_of_place", seq_lens=(256, 256)
+    )
+    constants = _make_constants(device, tokens=512, seq_lens=(256, 256))
+    clean_ref = _run_e2e(_to_device(cpu_inputs, device), constants)
+    torch_npu.npu.synchronize()
+
+    tensors = _to_device(cpu_inputs, device)
+    cu_cap = constants["cu_seqlens"].clone()
+    conv_init = tensors["conv_state"].clone()
+    ssm_init = tensors["ssm_state"].clone()
+    num_matrices = 4 * value_heads
+
+    # Warmup before capture
+    _ = custom_ops_lib.mega_gdn_prefill_op(
+        tensors["mixed_qkv"], tensors["b"], tensors["a"], tensors["z"],
+        tensors["conv_weight"], tensors["conv_state"], tensors["a_log"], tensors["dt_bias"],
+        tensors["conv_state_read_indices"], tensors["conv_state_write_indices"],
+        tensors["ssm_state_read_indices"], tensors["ssm_state_write_indices"],
+        tensors["ssm_state"], constants["mask_lower"], constants["mask_full"],
+        constants["minus_identity"], cu_cap, tensors["norm_weight"], num_matrices,
+    )
+    torch_npu.npu.synchronize()
+
+    tensors["conv_state"].copy_(conv_init)
+    tensors["ssm_state"].copy_(ssm_init)
+    graph = torch_npu.npu.NPUGraph()
+    with torch_npu.npu.graph(graph):
+        captured_out = custom_ops_lib.mega_gdn_prefill_op(
+            tensors["mixed_qkv"], tensors["b"], tensors["a"], tensors["z"],
+            tensors["conv_weight"], tensors["conv_state"], tensors["a_log"], tensors["dt_bias"],
+            tensors["conv_state_read_indices"], tensors["conv_state_write_indices"],
+            tensors["ssm_state_read_indices"], tensors["ssm_state_write_indices"],
+            tensors["ssm_state"], constants["mask_lower"], constants["mask_full"],
+            constants["minus_identity"], cu_cap, tensors["norm_weight"], num_matrices,
+        )
+    torch_npu.npu.synchronize()
+
+    # 1) Valid replay
+    tensors["conv_state"].copy_(conv_init)
+    tensors["ssm_state"].copy_(ssm_init)
+    graph.replay()
+    torch_npu.npu.synchronize()
+    assert torch.equal(captured_out, clean_ref["out"])
+
+    # 2) Tamper device-resident cu_seqlens without retiling and replay
+    for bad in ([0, 32, 64], [0, 384, 128], [-16, 256, 512], [0, 256, 2048]):
+        tensors["conv_state"].copy_(conv_init)
+        tensors["ssm_state"].copy_(ssm_init)
+        captured_out.zero_()
+        cu_cap.copy_(torch.tensor(bad, dtype=torch.int32, device=device))
+        graph.replay()
+        torch_npu.npu.synchronize()
+        assert torch.count_nonzero(captured_out).item() == 0
+        assert torch.equal(tensors["conv_state"], conv_init)
+        assert torch.equal(tensors["ssm_state"], ssm_init)
+
+    # 3) Restore valid cu_seqlens and replay again
+    tensors["conv_state"].copy_(conv_init)
+    tensors["ssm_state"].copy_(ssm_init)
+    cu_cap.copy_(torch.tensor([0, 256, 512], dtype=torch.int32, device=device))
+    graph.replay()
+    torch_npu.npu.synchronize()
+    assert torch.equal(captured_out, clean_ref["out"])

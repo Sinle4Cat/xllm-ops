@@ -205,6 +205,12 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
     const uint64_t heads = num_heads;
     const uint64_t key_heads = num_key_heads;
     const uint64_t matrices = tiling_data.num_matrices;
+    if (!qwen35_e2e_pto::IsValidVarlenCuSeqlensSchedule(
+            reinterpret_cast<const __gm__ int32_t *>(cu_seqlens_ptr),
+            static_cast<int64_t>(batch_size), total_tokens, num_heads,
+            tiling_data.num_matrices, static_cast<uint32_t>(kChunkSize))) {
+        return;
+    }
     uint64_t offset = 0;
 
     GM_ADDR compact_conv_state_snapshot_ptr = user_workspace + offset;
@@ -336,7 +342,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
     // stage rendezvous instead of the pipelined slot protocol.
 #endif
     if (TILING_KEY_IS(101)) {
-        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, half>(
+        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, half, true>(
             q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
             mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
             norm_output_ptr, g_sum_ptr,
@@ -352,7 +358,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
             ssm_state_read_indices_ptr,
             static_cast<int64_t>(tiling_data.ssm_state_slots));
     } else if (TILING_KEY_IS(102)) {
-        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, bfloat16_t>(
+        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, bfloat16_t, true>(
             q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
             mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
             norm_output_ptr, g_sum_ptr,
@@ -368,7 +374,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
             ssm_state_read_indices_ptr,
             static_cast<int64_t>(tiling_data.ssm_state_slots));
     } else if (TILING_KEY_IS(100)) {
-        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, float>(
+        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, float, true>(
             q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
             mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
             norm_output_ptr, g_sum_ptr,

@@ -388,10 +388,24 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   }
   ffts_addr = static_cast<uint64_t>(*attrs->GetAttrPointer<int64_t>(0));
   const int64_t num_matrices64 = *attrs->GetAttrPointer<int64_t>(1);
+  const uint64_t max_non_empty_seqs =
+      std::min<uint64_t>(static_cast<uint64_t>(batch_size),
+                         static_cast<uint64_t>(tokens));
+  const uint64_t max_chunks =
+      max_non_empty_seqs +
+      (static_cast<uint64_t>(tokens) - max_non_empty_seqs) / kChunkSize;
+  const uint64_t eff_bsnd_tokens =
+      (batch_size == 1 && static_cast<uint64_t>(tokens) > kA2A3StreamWindowTokens)
+          ? kA2A3StreamWindowTokens
+          : static_cast<uint64_t>(tokens);
   if (num_matrices64 <= 0 ||
       num_matrices64 >
           static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
-      num_matrices64 % heads64 != 0 || num_matrices64 > tokens64 * heads64) {
+      num_matrices64 % heads64 != 0 ||
+      static_cast<uint64_t>(num_matrices64) >
+          max_chunks * static_cast<uint64_t>(heads64) ||
+      eff_bsnd_tokens * static_cast<uint64_t>(heads) * kChunkSize >
+          std::numeric_limits<uint32_t>::max()) {
     return ge::GRAPH_FAILED;
   }
   const uint32_t num_matrices = static_cast<uint32_t>(num_matrices64);

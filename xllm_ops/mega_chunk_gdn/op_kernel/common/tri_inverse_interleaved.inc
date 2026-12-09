@@ -207,7 +207,9 @@ AICORE inline void InvertTilesInterleavedBSND(
                 const uint32_t valid0 = bsnd_tile_valid_sizes[t0];
                 const uint32_t valid1 = bsnd_tile_valid_sizes[t1];
                 wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-                if (valid0 < MatrixSize) {
+                if (valid0 == 0) {
+                    // Guarded invalid/empty tile: skip GM store while keeping pipe flags balanced.
+                } else if (valid0 < MatrixSize) {
                     DynamicAcc out0(valid0, valid0);
                     TASSIGN(out0, 0);
                     DynamicOut gm0(
@@ -223,7 +225,9 @@ AICORE inline void InvertTilesInterleavedBSND(
                 }
                 set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
                 wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
-                if (valid1 < MatrixSize) {
+                if (valid1 == 0) {
+                    // Guarded invalid/empty tile: skip GM store while keeping pipe flags balanced.
+                } else if (valid1 < MatrixSize) {
                     DynamicAcc out1(valid1, valid1);
                     TASSIGN(out1, TileLen * sizeof(OutputT));
                     DynamicOut gm1(

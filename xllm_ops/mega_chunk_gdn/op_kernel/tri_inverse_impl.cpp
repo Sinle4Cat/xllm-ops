@@ -44,26 +44,55 @@ struct BSNDVarlenTileInfo {
  * counting chunks per sequence.
  */
 AICORE inline BSNDVarlenTileInfo GetBSNDVarlenTileInfoFromCuSeqlens(uint32_t tile_id, uint32_t num_bsnd_heads,
-                                                                    uint32_t matrix_size, __gm__ int32_t *cu_seqlens)
+                                                                    uint32_t matrix_size, __gm__ int32_t *cu_seqlens,
+                                                                    uint32_t num_seqs, uint32_t max_tokens)
 {
+    if (num_bsnd_heads == 0 || matrix_size == 0 || cu_seqlens == nullptr || num_seqs == 0 || max_tokens == 0) {
+        return {0u, 0u};
+    }
     const uint32_t head_idx = tile_id % num_bsnd_heads;
     const uint32_t chunk_idx = tile_id / num_bsnd_heads;
 
-    uint32_t seq_start = static_cast<uint32_t>(cu_seqlens[0]);
-    uint32_t accumulated_chunks = 0;
-    for (uint32_t seq_idx = 0;; ++seq_idx) {
-        const uint32_t seq_end = static_cast<uint32_t>(cu_seqlens[seq_idx + 1]);
-        const uint32_t seq_len = seq_end - seq_start;
-        const uint32_t seq_num_chunks = CeilDiv(seq_len, matrix_size);
-        if (chunk_idx < accumulated_chunks + seq_num_chunks) {
-            const uint32_t local_chunk_idx = chunk_idx - accumulated_chunks;
-            const uint32_t row_start = seq_start + local_chunk_idx * matrix_size;
-            const uint32_t valid_size = min(static_cast<uint32_t>(seq_end - row_start), matrix_size);
-            return {row_start * num_bsnd_heads * matrix_size + head_idx * matrix_size, valid_size};
+    const int64_t raw_start = static_cast<int64_t>(cu_seqlens[0]);
+    if (raw_start < 0 || raw_start > static_cast<int64_t>(max_tokens)) {
+        return {0u, 0u};
+    }
+    uint64_t seq_start = static_cast<uint64_t>(raw_start);
+    uint64_t accumulated_chunks = 0;
+    for (uint32_t seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
+        const int64_t raw_end = static_cast<int64_t>(cu_seqlens[seq_idx + 1]);
+        if (raw_end < static_cast<int64_t>(seq_start) || raw_end > static_cast<int64_t>(max_tokens)) {
+            return {0u, 0u};
+        }
+        const uint64_t seq_end = static_cast<uint64_t>(raw_end);
+        const uint64_t seq_len = seq_end - seq_start;
+        const uint64_t seq_num_chunks =
+            (matrix_size == 128u)
+                ? ((seq_len + 127ull) >> 7)
+                : ((seq_len + static_cast<uint64_t>(matrix_size) - 1u) /
+                   static_cast<uint64_t>(matrix_size));
+        if (static_cast<uint64_t>(chunk_idx) < accumulated_chunks + seq_num_chunks) {
+            const uint64_t local_chunk_idx = static_cast<uint64_t>(chunk_idx) - accumulated_chunks;
+            const uint64_t row_start = seq_start + local_chunk_idx * static_cast<uint64_t>(matrix_size);
+            if (row_start >= seq_end || row_start >= static_cast<uint64_t>(max_tokens)) {
+                return {0u, 0u};
+            }
+            const uint64_t rem_rows = seq_end - row_start;
+            const uint32_t valid_size =
+                rem_rows < static_cast<uint64_t>(matrix_size) ? static_cast<uint32_t>(rem_rows) : matrix_size;
+            const uint64_t stride = static_cast<uint64_t>(num_bsnd_heads) * static_cast<uint64_t>(matrix_size);
+            const uint64_t offset64 =
+                row_start * stride + static_cast<uint64_t>(head_idx) * static_cast<uint64_t>(matrix_size);
+            const uint64_t max_offset64 = static_cast<uint64_t>(max_tokens) * stride;
+            if (offset64 >= max_offset64 || offset64 > 0xFFFFFFFFull) {
+                return {0u, 0u};
+            }
+            return {static_cast<uint32_t>(offset64), valid_size};
         }
         accumulated_chunks += seq_num_chunks;
         seq_start = seq_end;
     }
+    return {0u, 0u};
 }
 
 /*
@@ -816,7 +845,8 @@ template <typename InputT, typename OutputT, uint32_t MatrixSize, uint32_t NumTi
 AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
                                          uint32_t total_tiles, uint32_t num_bsnd_heads = 0,
                                          __gm__ int32_t *cu_seqlens = nullptr, uint32_t is_lower = 0,
-                                         bool use_precomputed_m_neg = false)
+                                         bool use_precomputed_m_neg = false,
+                                         uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     /* Initializations */
     constexpr uint32_t TileLen = MatrixSize * MatrixSize;
@@ -1041,7 +1071,7 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                     const BSNDVarlenTileInfo tile_info =
                         GetBSNDVarlenTileInfoFromCuSeqlens(
                             global_tile_id, num_bsnd_heads, MatrixSize,
-                            cu_seqlens);
+                            cu_seqlens, num_seqs, max_tokens);
                     bsnd_tile_offsets[tile_id] = tile_info.bsnd_offset;
                     bsnd_tile_valid_sizes[tile_id] = tile_info.valid_size;
                 } else {
@@ -1067,7 +1097,9 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                         MatrixSize * num_bsnd_heads);
                     wait_flag(PIPE_M, PIPE_MTE2,
                               static_cast<event_t>(tile_id));
-                    if (valid_size < MatrixSize) {
+                    if (valid_size == 0) {
+                        // Guarded invalid/empty tile: skip GM load.
+                    } else if (valid_size < MatrixSize) {
                         TileL1ABDynamic Y_dyn_l1_tile(valid_size,
                                                      valid_size);
                         TASSIGN(Y_dyn_l1_tile,
@@ -1185,7 +1217,8 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                 const uint32_t global_tile_id = global_tile_ids[tile_id];
                 if (cu_seqlens != nullptr) {
                     const BSNDVarlenTileInfo tile_info =
-                        GetBSNDVarlenTileInfoFromCuSeqlens(global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens);
+                        GetBSNDVarlenTileInfoFromCuSeqlens(global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens,
+                                                           num_seqs, max_tokens);
                     bsnd_tile_offsets[tile_id] = tile_info.bsnd_offset;
                     bsnd_tile_valid_sizes[tile_id] = tile_info.valid_size;
                 } else {
@@ -1196,7 +1229,9 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                 const uint32_t valid_size = bsnd_tile_valid_sizes[tile_id];
                 const int row_stride = static_cast<int>(MatrixSize * num_bsnd_heads);
                 wait_flag(PIPE_M, PIPE_MTE2, static_cast<event_t>(tile_id));
-                if (valid_size < MatrixSize) {
+                if (valid_size == 0) {
+                    // Guarded invalid/empty tile: skip GM load.
+                } else if (valid_size < MatrixSize) {
                     TileL1ABDynamic Y_dyn_l1_tile(valid_size, valid_size);
 #ifdef MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE
                     TASSIGN(Y_dyn_l1_tile,
@@ -1293,7 +1328,9 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                         bsnd_tile_valid_sizes[tile_id];
                     const int row_stride =
                         static_cast<int>(MatrixSize * num_bsnd_heads);
-                    if (valid_size < MatrixSize) {
+                    if (valid_size == 0) {
+                        // Guarded invalid/empty tile: skip GM load.
+                    } else if (valid_size < MatrixSize) {
                         TileL1ABDynamic M_neg_dyn_l1_tile(valid_size,
                                                          valid_size);
 #if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
@@ -1361,7 +1398,9 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                 const uint32_t bsnd_offset = bsnd_tile_offsets[tile_id];
                 const uint32_t valid_size = bsnd_tile_valid_sizes[tile_id];
                 const int row_stride = static_cast<int>(MatrixSize * num_bsnd_heads);
-                if (valid_size < MatrixSize) {
+                if (valid_size == 0) {
+                    // Guarded invalid/empty tile: skip GM store.
+                } else if (valid_size < MatrixSize) {
                     TileL0CDynamic c_l0_tail_tile(valid_size, valid_size);
                     TASSIGN(c_l0_tail_tile, 0x0 + final_c_buffer_index * TileLen * sizeof(OutputT));
                     GlobalTileDynamicOut M_inv_global_out_dyn(
@@ -1402,29 +1441,29 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
 template <uint32_t MatrixSize>
 AICORE inline bool CanUseA5Split64Solve(
     uint32_t total_tiles, uint32_t num_bsnd_heads,
-    __gm__ int32_t *cu_seqlens)
+    __gm__ int32_t *cu_seqlens, uint32_t num_seqs, uint32_t max_tokens)
 {
     if constexpr (MatrixSize != 128) {
         return false;
     }
-    if (cu_seqlens == nullptr || total_tiles == 0 ||
+    if (cu_seqlens == nullptr || total_tiles == 0 || num_bsnd_heads == 0 ||
+        num_seqs == 0 || max_tokens == 0 ||
         total_tiles % num_bsnd_heads != 0) {
         return false;
     }
 
     const uint32_t expected_chunks = total_tiles / num_bsnd_heads;
     int32_t seq_start = cu_seqlens[0];
-    if (seq_start < 0) {
+    if (seq_start < 0 || static_cast<uint32_t>(seq_start) > max_tokens) {
         return false;
     }
     uint32_t accumulated_chunks = 0;
-    // Every non-empty aligned sequence contributes at least one chunk, so
-    // expected_chunks is also a safe finite upper bound on the scan.
     for (uint32_t seq_idx = 0;
-         seq_idx < expected_chunks && accumulated_chunks < expected_chunks;
+         seq_idx < num_seqs && accumulated_chunks < expected_chunks;
          ++seq_idx) {
         const int32_t seq_end = cu_seqlens[seq_idx + 1];
-        if (seq_end <= seq_start) {
+        if (seq_end <= seq_start ||
+            static_cast<uint32_t>(seq_end) > max_tokens) {
             return false;
         }
         const uint32_t seq_len =
@@ -1513,7 +1552,7 @@ AICORE inline void TriInvA5Split64RecursiveKernel(
     __gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
     uint32_t total_tiles, uint32_t num_bsnd_heads,
     __gm__ int32_t *cu_seqlens, __gm__ InputT *packed_workspace,
-    uint32_t is_lower)
+    uint32_t is_lower, uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     (void)M_inv;
     (void)is_lower;
@@ -1591,7 +1630,8 @@ AICORE inline void TriInvA5Split64RecursiveKernel(
          global_tile_id += get_block_num()) {
         const BSNDVarlenTileInfo tile_info =
             GetBSNDVarlenTileInfoFromCuSeqlens(
-                global_tile_id, num_bsnd_heads, FullSize, cu_seqlens);
+                global_tile_id, num_bsnd_heads, FullSize, cu_seqlens,
+                num_seqs, max_tokens);
         const uint32_t row_stride = FullSize * num_bsnd_heads;
         __gm__ float *packed_out = reinterpret_cast<__gm__ float *>(
             packed_workspace + get_block_idx() * 2 * FullLen);
@@ -1727,7 +1767,9 @@ template <typename InputT, typename OutputT, uint32_t MatrixSize, bool IsBSND, t
 AICORE inline void TriInvA5SeriesKernel(__gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
                                         uint32_t total_tiles, uint32_t num_bsnd_heads,
                                         __gm__ int32_t *cu_seqlens,
-                                        __gm__ InputT *packed_workspace)
+                                        __gm__ InputT *packed_workspace,
+                                        uint32_t num_seqs = 0,
+                                        uint32_t max_tokens = 0)
 {
     static_assert(IsBSND, "The A5 GDN solver expects BSND matrices.");
     // The fp32 UB recurrence is stable for the short/partial blocks seen in
@@ -1793,7 +1835,8 @@ AICORE inline void TriInvA5SeriesKernel(__gm__ StoreT *M_inv, __gm__ InputT *M, 
         uint32_t valid_size;
         if (cu_seqlens != nullptr) {
             const BSNDVarlenTileInfo tile_info =
-                GetBSNDVarlenTileInfoFromCuSeqlens(global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens);
+                GetBSNDVarlenTileInfoFromCuSeqlens(global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens,
+                                                   num_seqs, max_tokens);
             bsnd_offset = tile_info.bsnd_offset;
             valid_size = tile_info.valid_size;
         } else {
@@ -1879,16 +1922,17 @@ AICORE inline void TriInvA5PackedRecursiveKernel(
     __gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
     uint32_t total_tiles, uint32_t num_bsnd_heads,
     __gm__ int32_t *cu_seqlens, __gm__ InputT *packed_workspace,
-    uint32_t is_lower)
+    uint32_t is_lower, uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     static_assert(IsBSND, "The A5 packed recursive solver expects BSND matrices.");
 #ifdef MEGA_CHUNK_GDN_A5_SPLIT64_SOLVE
     if constexpr (MatrixSize == 128) {
         if (is_lower != 0 && CanUseA5Split64Solve<MatrixSize>(
-                total_tiles, num_bsnd_heads, cu_seqlens)) {
+                total_tiles, num_bsnd_heads, cu_seqlens, num_seqs,
+                max_tokens)) {
             TriInvA5Split64RecursiveKernel<InputT, OutputT, StoreT>(
                 M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-                packed_workspace, is_lower);
+                packed_workspace, is_lower, num_seqs, max_tokens);
             return;
         }
     }
@@ -1977,14 +2021,16 @@ AICORE inline void TriInvA5PackedRecursiveKernel(
                 cu_seqlens != nullptr
                     ? GetBSNDVarlenTileInfoFromCuSeqlens(
                           global_tile_id, num_bsnd_heads, MatrixSize,
-                          cu_seqlens)
+                          cu_seqlens, num_seqs, max_tokens)
                     : BSNDVarlenTileInfo{
                           GetBSNDFixedTileOffset(global_tile_id,
                                                  num_bsnd_heads,
                                                  MatrixSize),
                           MatrixSize};
             const uint32_t row_stride = MatrixSize * num_bsnd_heads;
-            if (tile_info.valid_size < MatrixSize) {
+            if (tile_info.valid_size == 0) {
+                // Guarded invalid/empty tile: skip GM load.
+            } else if (tile_info.valid_size < MatrixSize) {
                 DynamicTileL1AB dynamic_input(tile_info.valid_size,
                                               tile_info.valid_size);
                 TASSIGN(dynamic_input, 5 * TileBytes);
@@ -2066,7 +2112,8 @@ template <typename InputT, typename OutputT, uint32_t MatrixSize, bool IsBSND, t
 AICORE inline void TriInvA5BlockedKernel(
     __gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
     uint32_t total_tiles, uint32_t num_bsnd_heads,
-    __gm__ int32_t *cu_seqlens, __gm__ InputT *packed_workspace)
+    __gm__ int32_t *cu_seqlens, __gm__ InputT *packed_workspace,
+    uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     static_assert(IsBSND, "The A5 GDN solver expects BSND matrices.");
     static_assert(MatrixSize % 16 == 0,
@@ -2276,7 +2323,7 @@ AICORE inline void TriInvA5BlockedKernel(
             if (cu_seqlens != nullptr) {
                 valid_size = GetBSNDVarlenTileInfoFromCuSeqlens(
                     global_tile_id, num_bsnd_heads, MatrixSize,
-                    cu_seqlens).valid_size;
+                    cu_seqlens, num_seqs, max_tokens).valid_size;
             } else {
                 valid_size = MatrixSize;
             }
@@ -2482,7 +2529,7 @@ AICORE inline void TriInvA5BlockedKernel(
             if (cu_seqlens != nullptr) {
                 valid_size = GetBSNDVarlenTileInfoFromCuSeqlens(
                     global_tile_id, num_bsnd_heads, MatrixSize,
-                    cu_seqlens).valid_size;
+                    cu_seqlens, num_seqs, max_tokens).valid_size;
             } else {
                 valid_size = MatrixSize;
             }
@@ -2766,7 +2813,8 @@ AICORE inline void TriInvA5BlockedKernel(
         if (cu_seqlens != nullptr) {
             const BSNDVarlenTileInfo tile_info =
                 GetBSNDVarlenTileInfoFromCuSeqlens(
-                    global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens);
+                    global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens,
+                    num_seqs, max_tokens);
             valid_size = tile_info.valid_size;
         } else {
             valid_size = MatrixSize;
@@ -3049,7 +3097,8 @@ AICORE inline void TriInvA5SyncCubeKernel(__gm__ StoreT *M_inv, __gm__ InputT *M
 template <typename InputT, uint32_t MatrixSize>
 AICORE inline void TriInvA5DumpBsndBuffer(
     __gm__ InputT *dst, __gm__ InputT *src, uint32_t total_tiles,
-    uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens)
+    uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens,
+    uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     constexpr uint32_t RowsPerTile = 16;
     using StridedShape = Shape<1, 1, 1, DYNAMIC, DYNAMIC>;
@@ -3070,7 +3119,7 @@ AICORE inline void TriInvA5DumpBsndBuffer(
             cu_seqlens != nullptr
                 ? GetBSNDVarlenTileInfoFromCuSeqlens(
                       global_tile_id, num_bsnd_heads, MatrixSize,
-                      cu_seqlens)
+                      cu_seqlens, num_seqs, max_tokens)
                 : BSNDVarlenTileInfo{
                       GetBSNDFixedTileOffset(global_tile_id,
                                              num_bsnd_heads, MatrixSize),
@@ -3112,7 +3161,8 @@ template <typename InputT, uint32_t MatrixSize, bool IsBSND, typename StoreT>
 AICORE inline void TriInvA5PackedVectorKernel(
     __gm__ StoreT *M_inv, __gm__ InputT *M, uint32_t total_tiles,
     uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens,
-    __gm__ InputT *packed_workspace)
+    __gm__ InputT *packed_workspace, uint32_t num_seqs = 0,
+    uint32_t max_tokens = 0)
 {
     static_assert(IsBSND, "The A5 GDN solver expects BSND matrices.");
     static_assert(std::is_same_v<InputT, StoreT> &&
@@ -3149,7 +3199,8 @@ AICORE inline void TriInvA5PackedVectorKernel(
         if (cu_seqlens != nullptr) {
             const BSNDVarlenTileInfo tile_info =
                 GetBSNDVarlenTileInfoFromCuSeqlens(
-                    global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens);
+                    global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens,
+                    num_seqs, max_tokens);
             bsnd_offset = tile_info.bsnd_offset;
             valid_size = tile_info.valid_size;
         } else {
@@ -3237,7 +3288,8 @@ template <typename InputT, typename StoreT>
 AICORE inline void TriInvA5Split64Fp32VectorKernel(
     __gm__ StoreT *M_inv, uint32_t total_tiles,
     uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens,
-    __gm__ InputT *packed_workspace)
+    __gm__ InputT *packed_workspace, uint32_t num_seqs = 0,
+    uint32_t max_tokens = 0)
 {
     static_assert(sizeof(InputT) == 2,
                   "The split64 workspace aliases two fp16 slots as fp32.");
@@ -3284,7 +3336,8 @@ AICORE inline void TriInvA5Split64Fp32VectorKernel(
          global_tile_id += block_num) {
         const BSNDVarlenTileInfo tile_info =
             GetBSNDVarlenTileInfoFromCuSeqlens(
-                global_tile_id, num_bsnd_heads, FullSize, cu_seqlens);
+                global_tile_id, num_bsnd_heads, FullSize, cu_seqlens,
+                num_seqs, max_tokens);
         __gm__ float *fp32_base = reinterpret_cast<__gm__ float *>(
             packed_workspace + block_idx * 2 * FullLen);
 
@@ -3362,17 +3415,19 @@ template <typename InputT, uint32_t MatrixSize, bool IsBSND, typename StoreT,
 AICORE inline void TriInvA5PackedFp32VectorKernel(
     __gm__ StoreT *M_inv, __gm__ InputT *M, uint32_t total_tiles,
     uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens,
-    __gm__ InputT *packed_workspace, uint32_t is_lower = 1)
+    __gm__ InputT *packed_workspace, uint32_t is_lower = 1,
+    uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     static_assert(IsBSND, "The A5 fp32 packed solver expects BSND matrices.");
 #if defined(MEGA_CHUNK_GDN_A5_SPLIT64_SOLVE) && \
     defined(__DAV_C310_VEC__)
     if constexpr (MatrixSize == 128) {
         if (is_lower != 0 && CanUseA5Split64Solve<MatrixSize>(
-                total_tiles, num_bsnd_heads, cu_seqlens)) {
+                total_tiles, num_bsnd_heads, cu_seqlens, num_seqs,
+                max_tokens)) {
             TriInvA5Split64Fp32VectorKernel<InputT, StoreT>(
                 M_inv, total_tiles, num_bsnd_heads, cu_seqlens,
-                packed_workspace);
+                packed_workspace, num_seqs, max_tokens);
             return;
         }
     }
@@ -3423,7 +3478,8 @@ AICORE inline void TriInvA5PackedFp32VectorKernel(
         const BSNDVarlenTileInfo tile_info =
             cu_seqlens != nullptr
                 ? GetBSNDVarlenTileInfoFromCuSeqlens(
-                      global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens)
+                      global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens,
+                      num_seqs, max_tokens)
                 : BSNDVarlenTileInfo{
                       GetBSNDFixedTileOffset(global_tile_id, num_bsnd_heads,
                                              MatrixSize),
@@ -3651,7 +3707,8 @@ AICORE inline void TriInvA5UbVectorKernel(
     __gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
     uint32_t total_tiles,
     uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens,
-    __gm__ InputT *packed_workspace)
+    __gm__ InputT *packed_workspace, uint32_t num_seqs = 0,
+    uint32_t max_tokens = 0)
 {
     static_assert(IsBSND, "The A5 GDN solver expects BSND matrices.");
     static_assert(std::is_same_v<InputT, StoreT> &&
@@ -3827,7 +3884,7 @@ AICORE inline void TriInvA5UbVectorKernel(
                 const BSNDVarlenTileInfo tile_info =
                     GetBSNDVarlenTileInfoFromCuSeqlens(
                         global_tile_id, num_bsnd_heads, MatrixSize,
-                        cu_seqlens);
+                        cu_seqlens, num_seqs, max_tokens);
                 bsnd_offset = tile_info.bsnd_offset;
                 valid_size = tile_info.valid_size;
             } else {
@@ -4811,7 +4868,8 @@ AICORE inline void TriInvA5UbVectorKernel(
         if (cu_seqlens != nullptr) {
             const BSNDVarlenTileInfo tile_info =
                 GetBSNDVarlenTileInfoFromCuSeqlens(
-                    global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens);
+                    global_tile_id, num_bsnd_heads, MatrixSize, cu_seqlens,
+                    num_seqs, max_tokens);
             bsnd_offset = tile_info.bsnd_offset;
             valid_size = tile_info.valid_size;
         } else {
@@ -5256,21 +5314,23 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
                                      uint32_t num_bsnd_heads = 0, __gm__ int32_t *cu_seqlens = nullptr,
                                      uint32_t is_lower = 0,
                                      __gm__ InputT *a5_packed_workspace = nullptr,
-                                     bool use_precomputed_m_neg = false)
+                                     bool use_precomputed_m_neg = false,
+                                     uint32_t num_seqs = 0,
+                                     uint32_t max_tokens = 0)
 {
 #if defined(__DAV_C310_CUBE__)
 #ifdef MEGA_CHUNK_GDN_A5_DIRECT_RECURSIVE_CUBE_FP32_SOLVE
     TriInvA5PackedRecursiveKernel<InputT, OutputT, MatrixSize, IsBSND,
                                   StoreT, float, true>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace, is_lower);
+        a5_packed_workspace, is_lower, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_REFERENCE_RECURSIVE_CUBE_SYNC_SOLVE)
     (void)a5_packed_workspace;
     TriInvRecUnrollKernel<InputT, OutputT, MatrixSize,
                           NumTilesPerCubeIter, IsBSND, StoreT,
                           WaitForKktReady, PrecomputedAuxiliary>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens, is_lower,
-        use_precomputed_m_neg);
+        use_precomputed_m_neg, num_seqs, max_tokens);
     // The standalone reference kernel returns only after its final FIX
     // stores.  In the fused MIX kernel, explicitly publish that completion
     // to both local AIV subblocks before they enter WY.
@@ -5281,27 +5341,27 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
     TriInvA5PackedRecursiveKernel<InputT, OutputT, MatrixSize, IsBSND,
                                   StoreT, float>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace, is_lower);
+        a5_packed_workspace, is_lower, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_PACKED_RECURSIVE_CUBE_SOLVE)
     TriInvA5PackedRecursiveKernel<InputT, OutputT, MatrixSize, IsBSND,
                                   StoreT>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace, is_lower);
+        a5_packed_workspace, is_lower, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_REFERENCE_RECURSIVE_CUBE_SOLVE)
     (void)a5_packed_workspace;
     TriInvRecUnrollKernel<InputT, OutputT, MatrixSize,
                           NumTilesPerCubeIter, IsBSND, StoreT,
                           WaitForKktReady, PrecomputedAuxiliary>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens, is_lower,
-        use_precomputed_m_neg);
+        use_precomputed_m_neg, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_FULL_MATRIX_CUBE_SOLVE)
     TriInvA5SeriesKernel<InputT, OutputT, MatrixSize, IsBSND, StoreT>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace);
+        a5_packed_workspace, num_seqs, max_tokens);
 #else
     TriInvA5BlockedKernel<InputT, OutputT, MatrixSize, IsBSND, StoreT>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace);
+        a5_packed_workspace, num_seqs, max_tokens);
 #endif
 #elif defined(__DAV_C310_VEC__)
     (void)is_lower;
@@ -5311,7 +5371,7 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
     TriInvA5PackedFp32VectorKernel<InputT, MatrixSize, IsBSND, StoreT,
                                    false>(
         M_inv, M, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace, is_lower);
+        a5_packed_workspace, is_lower, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_REFERENCE_RECURSIVE_CUBE_SYNC_SOLVE)
     (void)M_inv;
     (void)M;
@@ -5321,19 +5381,21 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
     (void)cu_seqlens;
     (void)a5_packed_workspace;
     (void)use_precomputed_m_neg;
+    (void)num_seqs;
+    (void)max_tokens;
     wait_intra_block(PIPE_MTE2, 8);
 #elif defined(MEGA_CHUNK_GDN_A5_PACKED_RECURSIVE_CUBE_FP32_SOLVE)
     (void)I_neg;
     (void)use_precomputed_m_neg;
     TriInvA5PackedFp32VectorKernel<InputT, MatrixSize, IsBSND, StoreT>(
         M_inv, M, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace);
+        a5_packed_workspace, 1, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_PACKED_RECURSIVE_CUBE_SOLVE)
     (void)I_neg;
     (void)use_precomputed_m_neg;
     TriInvA5PackedVectorKernel<InputT, MatrixSize, IsBSND, StoreT>(
         M_inv, M, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace);
+        a5_packed_workspace, num_seqs, max_tokens);
 #elif defined(MEGA_CHUNK_GDN_A5_REFERENCE_RECURSIVE_CUBE_SOLVE)
     (void)M_inv;
     (void)M;
@@ -5343,14 +5405,16 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
     (void)cu_seqlens;
     (void)a5_packed_workspace;
     (void)use_precomputed_m_neg;
+    (void)num_seqs;
+    (void)max_tokens;
 #elif defined(MEGA_CHUNK_GDN_A5_FULL_MATRIX_CUBE_SOLVE)
     TriInvA5PackedVectorKernel<InputT, MatrixSize, IsBSND, StoreT>(
         M_inv, M, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace);
+        a5_packed_workspace, num_seqs, max_tokens);
 #else
     TriInvA5UbVectorKernel<InputT, MatrixSize, IsBSND, StoreT>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens,
-        a5_packed_workspace);
+        a5_packed_workspace, num_seqs, max_tokens);
 #endif
 #elif (__CHECK_FEATURE_AT_PRECOMPILE) || (__CCE_AICORE__ == 220 && defined(__DAV_C220_CUBE__))
 
@@ -5358,7 +5422,7 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
                           IsBSND, StoreT, WaitForKktReady,
                           PrecomputedAuxiliary>(
         M_inv, M, I_neg, total_tiles, num_bsnd_heads, cu_seqlens, is_lower,
-        use_precomputed_m_neg);
+        use_precomputed_m_neg, num_seqs, max_tokens);
 #else
 // Nothing to do on AIV
 #endif
@@ -5367,26 +5431,31 @@ AICORE void runKernelTriInvRecUnroll(__gm__ StoreT *M_inv, __gm__ InputT *M, __g
 template <typename InputT, uint32_t NumTilesPerCubeIter, bool IsBSND>
 AICORE void run_tri_inv_rec_unroll(__gm__ float *tensor_out, __gm__ InputT *tensor_in, __gm__ InputT *minus_identity_in,
                                    uint32_t matrix_size, uint32_t num_matrices, uint32_t num_bsnd_heads,
-                                   __gm__ int32_t *cu_seqlens = nullptr, uint32_t is_lower = 0)
+                                   __gm__ int32_t *cu_seqlens = nullptr, uint32_t is_lower = 0,
+                                   uint32_t num_seqs = 0, uint32_t max_tokens = 0)
 {
     static_assert(std::is_same_v<InputT, half> || std::is_same_v<InputT, bfloat16_t>,
                   "tri_inv_rec_unroll supports only fp16/bf16.");
     switch (matrix_size) {
         case 16:
             runKernelTriInvRecUnroll<InputT, float, 16, NumTilesPerCubeIter, IsBSND>(
-                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower);
+                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower,
+                nullptr, false, num_seqs, max_tokens);
             break;
         case 32:
             runKernelTriInvRecUnroll<InputT, float, 32, NumTilesPerCubeIter, IsBSND>(
-                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower);
+                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower,
+                nullptr, false, num_seqs, max_tokens);
             break;
         case 64:
             runKernelTriInvRecUnroll<InputT, float, 64, NumTilesPerCubeIter, IsBSND>(
-                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower);
+                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower,
+                nullptr, false, num_seqs, max_tokens);
             break;
         case 128:
             runKernelTriInvRecUnroll<InputT, float, 128, NumTilesPerCubeIter, IsBSND>(
-                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower);
+                tensor_out, tensor_in, minus_identity_in, num_matrices, num_bsnd_heads, cu_seqlens, is_lower,
+                nullptr, false, num_seqs, max_tokens);
             break;
     }
 }
@@ -6020,11 +6089,13 @@ template <typename T>
 AICORE inline void runKernelTriInvBlocked64ResidentInplaceBSND(
     __gm__ T *matrix_gm, __gm__ T *minus_identity,
     uint32_t total_matrices, uint32_t num_heads,
-    __gm__ int32_t *cu_seqlens)
+    __gm__ int32_t *cu_seqlens, uint32_t num_seqs = 0,
+    uint32_t max_tokens = 0)
 {
 #if (__CHECK_FEATURE_AT_PRECOMPILE) || \
     (__CCE_AICORE__ == 220 && defined(__DAV_C220_CUBE__))
-    if (num_heads == 0 || total_matrices == 0 || cu_seqlens == nullptr) return;
+    if (num_heads == 0 || total_matrices == 0 || cu_seqlens == nullptr ||
+        num_seqs == 0 || max_tokens == 0) return;
 
     constexpr uint32_t Tile64Bytes = 64 * 64 * sizeof(T);
     constexpr uint32_t Identity64Addr = 0;
@@ -6048,8 +6119,10 @@ AICORE inline void runKernelTriInvBlocked64ResidentInplaceBSND(
          matrix_id += block_num) {
         const BSNDVarlenTileInfo tile_info =
             GetBSNDVarlenTileInfoFromCuSeqlens(
-                matrix_id, num_heads, 128, cu_seqlens);
-        if (tile_info.valid_size <= 64) {
+                matrix_id, num_heads, 128, cu_seqlens, num_seqs, max_tokens);
+        if (tile_info.valid_size == 0) {
+            continue;
+        } else if (tile_info.valid_size <= 64) {
             BlockedSolveTail64ResidentInplace<T>(
                 matrix_gm, tile_info.bsnd_offset, row_stride,
                 tile_info.valid_size, identity64, minus_identity64);

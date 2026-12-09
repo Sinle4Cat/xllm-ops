@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <initializer_list>
+#include <limits>
 
 #include "register/op_def_registry.h"
 
@@ -74,17 +75,53 @@ static ge::graphStatus InferShape(gert::InferShapeContext *context)
     if (qShape == nullptr || vShape == nullptr || gShape == nullptr || cuShape == nullptr) {
         return GRAPH_FAILED;
     }
+    if ((qShape->GetDimNum() != 0 && qShape->GetDimNum() != 4) ||
+        (vShape->GetDimNum() != 0 && vShape->GetDimNum() != 4) ||
+        (cuShape->GetDimNum() != 0 && cuShape->GetDimNum() != 1)) {
+        return GRAPH_FAILED;
+    }
+    if (cuShape->GetDimNum() == 1 && cuShape->GetDim(0) >= 0 && cuShape->GetDim(0) < 2) {
+        return GRAPH_FAILED;
+    }
 
-    const int64_t totalTokens = qShape->GetDim(1);
-    const int64_t numHeads = vShape->GetDim(2);
+    const int64_t totalTokens = qShape->GetDimNum() == 4 ? qShape->GetDim(1) : -1;
+    const int64_t numHeads = vShape->GetDimNum() == 4 ? vShape->GetDim(2) : -1;
+    if ((qShape->GetDimNum() == 4 && totalTokens == 0) || (vShape->GetDimNum() == 4 && numHeads == 0)) {
+        return GRAPH_FAILED;
+    }
     int64_t numMatrices = 0;
     if (context->GetAttrs() != nullptr &&
         context->GetAttrs()->GetAttrPointer<int64_t>(NUM_MATRICES_ATTR) != nullptr) {
         numMatrices = *context->GetAttrs()->GetAttrPointer<int64_t>(NUM_MATRICES_ATTR);
+        if (numMatrices < 0) {
+            return GRAPH_FAILED;
+        }
     }
-    const int64_t inferredMatrices =
-        numMatrices > 0 ? numMatrices : ((totalTokens + kChunkSize - 1) / kChunkSize) * numHeads;
-    const int64_t numSequences = cuShape->GetDim(0) - 1;
+    int64_t inferredMatrices = -1;
+    if (numMatrices > 0) {
+        inferredMatrices = numMatrices;
+    } else if (totalTokens >= 0 && numHeads >= 0) {
+        const int64_t inferredChunks =
+            (totalTokens / static_cast<int64_t>(kChunkSize)) +
+            ((totalTokens % static_cast<int64_t>(kChunkSize)) != 0 ? 1 : 0);
+        if (numHeads > 0 &&
+            inferredChunks > std::numeric_limits<int64_t>::max() / numHeads) {
+            return GRAPH_FAILED;
+        }
+        inferredMatrices = inferredChunks * numHeads;
+    }
+    const int64_t numSequences =
+        (cuShape->GetDimNum() == 1 && cuShape->GetDim(0) >= 2) ? (cuShape->GetDim(0) - 1) : -1;
+    if (numMatrices > 0 && totalTokens > 0 && numHeads > 0 && numSequences > 0) {
+        if ((numMatrices % numHeads) != 0) {
+            return GRAPH_FAILED;
+        }
+        const int64_t maxNonEmpty = numSequences < totalTokens ? numSequences : totalTokens;
+        const int64_t maxChunks = maxNonEmpty + (totalTokens - maxNonEmpty) / static_cast<int64_t>(kChunkSize);
+        if ((numMatrices / numHeads) > maxChunks) {
+            return GRAPH_FAILED;
+        }
+    }
 
     *context->GetOutputShape(OUT_INDEX) = *vShape;
     *context->GetOutputShape(G_SUM_INDEX) = *gShape;

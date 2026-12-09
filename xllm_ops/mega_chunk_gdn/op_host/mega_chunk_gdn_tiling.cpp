@@ -112,18 +112,36 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     blockDim = std::max<uint32_t>(blockDim, 1);
 
     const gert::StorageShape *qShape = context->GetInputShape(Q_INDEX);
+    const gert::StorageShape *kShape = context->GetInputShape(K_INDEX);
     const gert::StorageShape *vShape = context->GetInputShape(V_INDEX);
+    const gert::StorageShape *gShape = context->GetInputShape(G_INDEX);
+    const gert::StorageShape *betaShape = context->GetInputShape(BETA_INDEX);
+    const gert::StorageShape *maskLowerShape = context->GetInputShape(MASK_LOWER_INDEX);
+    const gert::StorageShape *maskFullShape = context->GetInputShape(MASK_FULL_INDEX);
+    const gert::StorageShape *minusIdShape = context->GetInputShape(MINUS_IDENTITY_INDEX);
     const gert::StorageShape *cuShape = context->GetInputShape(CU_SEQLENS_INDEX);
-    if (qShape == nullptr || vShape == nullptr || cuShape == nullptr) {
-        return FailTiling("missing q/v/cu_seqlens shape");
+    if (qShape == nullptr || kShape == nullptr || vShape == nullptr || gShape == nullptr || betaShape == nullptr ||
+        maskLowerShape == nullptr || maskFullShape == nullptr || minusIdShape == nullptr || cuShape == nullptr) {
+        return FailTiling("missing required input shape");
     }
 
     const auto &qOriginShape = qShape->GetOriginShape();
+    const auto &kOriginShape = kShape->GetOriginShape();
     const auto &vOriginShape = vShape->GetOriginShape();
+    const auto &gOriginShape = gShape->GetOriginShape();
+    const auto &betaOriginShape = betaShape->GetOriginShape();
     const auto &cuOriginShape = cuShape->GetOriginShape();
-    if (qOriginShape.GetDimNum() != 4 || vOriginShape.GetDimNum() != 4 || qOriginShape.GetDim(3) != kHeadDim ||
-        vOriginShape.GetDim(3) != kHeadDim) {
-        return FailTiling("invalid q/v shape q=" + ShapeToString(qOriginShape) + " v=" +
+    if (qOriginShape.GetDimNum() != 4 || kOriginShape.GetDimNum() != 4 || vOriginShape.GetDimNum() != 4 ||
+        qOriginShape.GetDim(0) != 1 || kOriginShape.GetDim(0) != 1 || vOriginShape.GetDim(0) != 1 ||
+        qOriginShape.GetDim(1) <= 0 || qOriginShape.GetDim(1) > std::numeric_limits<uint32_t>::max() ||
+        qOriginShape.GetDim(2) <= 0 || qOriginShape.GetDim(2) > std::numeric_limits<uint32_t>::max() ||
+        vOriginShape.GetDim(2) <= 0 || vOriginShape.GetDim(2) > std::numeric_limits<uint32_t>::max() ||
+        kOriginShape.GetDim(1) != qOriginShape.GetDim(1) || vOriginShape.GetDim(1) != qOriginShape.GetDim(1) ||
+        qOriginShape.GetDim(3) != kHeadDim || kOriginShape.GetDim(3) != kHeadDim ||
+        vOriginShape.GetDim(3) != kHeadDim || kOriginShape.GetDim(2) != qOriginShape.GetDim(2) ||
+        cuOriginShape.GetDimNum() != 1 || cuOriginShape.GetDim(0) < 2 ||
+        (cuOriginShape.GetDim(0) - 1) > std::numeric_limits<uint32_t>::max()) {
+        return FailTiling("invalid q/k/v/cu shape q=" + ShapeToString(qOriginShape) + " v=" +
                           ShapeToString(vOriginShape) + " cu=" + ShapeToString(cuOriginShape));
     }
     const uint32_t totalTokens = static_cast<uint32_t>(qOriginShape.GetDim(1));
@@ -134,6 +152,19 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
                           std::to_string(numKeyHeads) + " q=" + ShapeToString(qOriginShape) + " v=" +
                           ShapeToString(vOriginShape));
     }
+    const int64_t expectedGateElems = static_cast<int64_t>(totalTokens) * static_cast<int64_t>(numHeads);
+    const int64_t minConstMatElems = static_cast<int64_t>(kChunkSize) * static_cast<int64_t>(kChunkSize);
+#ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
+    const int64_t minMinusIdElems = 2 * minConstMatElems;
+#else
+    const int64_t minMinusIdElems = minConstMatElems;
+#endif
+    if (gOriginShape.GetShapeSize() != expectedGateElems || betaOriginShape.GetShapeSize() != expectedGateElems ||
+        maskLowerShape->GetOriginShape().GetShapeSize() < minConstMatElems ||
+        maskFullShape->GetOriginShape().GetShapeSize() < minConstMatElems ||
+        minusIdShape->GetOriginShape().GetShapeSize() < minMinusIdElems) {
+        return FailTiling("invalid g/beta/mask/minus_identity shape");
+    }
     const int64_t batchSize = cuOriginShape.GetDim(0) - 1;
 
     int64_t numMatricesAttr = 0;
@@ -141,9 +172,20 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     if (attrs != nullptr && attrs->GetAttrPointer<int64_t>(NUM_MATRICES_ATTR) != nullptr) {
         numMatricesAttr = *attrs->GetAttrPointer<int64_t>(NUM_MATRICES_ATTR);
     }
+    if (numMatricesAttr < 0 || numMatricesAttr > std::numeric_limits<uint32_t>::max()) {
+        return FailTiling("invalid num_matrices attr=" + std::to_string(numMatricesAttr));
+    }
     int64_t hasInitialState = 0;
     if (attrs != nullptr && attrs->GetAttrPointer<bool>(HAS_INITIAL_STATE_ATTR) != nullptr) {
         hasInitialState = *attrs->GetAttrPointer<bool>(HAS_INITIAL_STATE_ATTR) ? 1 : 0;
+    }
+    if (hasInitialState != 0) {
+        const gert::StorageShape *initStateShape = context->GetInputShape(INITIAL_STATE_INDEX);
+        const int64_t minStateElems =
+            batchSize * static_cast<int64_t>(numHeads) * static_cast<int64_t>(kHeadDim) * static_cast<int64_t>(kHeadDim);
+        if (initStateShape == nullptr || initStateShape->GetOriginShape().GetShapeSize() < minStateElems) {
+            return FailTiling("invalid initial_state shape");
+        }
     }
     uint64_t fftsAddr = 0;
     if (attrs != nullptr && attrs->GetAttrPointer<int64_t>(FFTS_ADDR_ATTR) != nullptr) {
@@ -151,11 +193,26 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     }
 
     uint32_t numMatrices = 0;
-    if (numMatricesAttr > 0 && numMatricesAttr <= std::numeric_limits<uint32_t>::max()) {
+    if (numMatricesAttr > 0) {
         numMatrices = static_cast<uint32_t>(numMatricesAttr);
+    } else {
+        const uint64_t defaultMatrices =
+            static_cast<uint64_t>(CeilDiv(totalTokens, kChunkSize)) * static_cast<uint64_t>(numHeads);
+        if (defaultMatrices == 0 || defaultMatrices > std::numeric_limits<uint32_t>::max()) {
+            return FailTiling("default num_matrices overflow");
+        }
+        numMatrices = static_cast<uint32_t>(defaultMatrices);
     }
-    if (numMatrices == 0) {
-        numMatrices = CeilDiv(totalTokens, kChunkSize) * numHeads;
+    const uint64_t maxNonEmptySeqs =
+        std::min<uint64_t>(static_cast<uint64_t>(batchSize), static_cast<uint64_t>(totalTokens));
+    const uint64_t maxChunks =
+        maxNonEmptySeqs + (static_cast<uint64_t>(totalTokens) - maxNonEmptySeqs) / static_cast<uint64_t>(kChunkSize);
+    if ((numMatrices % numHeads) != 0 ||
+        static_cast<uint64_t>(numMatrices) > maxChunks * static_cast<uint64_t>(numHeads) ||
+        static_cast<uint64_t>(totalTokens) * static_cast<uint64_t>(numHeads) * static_cast<uint64_t>(kChunkSize) >
+            std::numeric_limits<uint32_t>::max()) {
+        return FailTiling("num_matrices out of bounds num_matrices=" + std::to_string(numMatrices) +
+                          " max_chunks=" + std::to_string(maxChunks) + " H=" + std::to_string(numHeads));
     }
     if (isAscend950) {
         // Keep every chunk/sequence of a head on the same MIX block.  The A5

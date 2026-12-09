@@ -265,3 +265,146 @@ def test_mega_chunk_gdn_prefill_warmup_h4_hg2_smoke():
     assert final_state.shape == (1, 4, 128, 128)
     assert torch.isfinite(out.float()).all()
     assert torch.isfinite(final_state.float()).all()
+
+
+def test_mega_chunk_gdn_empty_seq_and_padded_valid_schedule():
+    device = torch.device("npu:0")
+    torch_npu.npu.set_device(device)
+    # 1) Batch with an empty sequence [0, 128, 128, 256]
+    q, k, v, g, beta = _make_inputs(256, 4, 2, seed=11, dtype=torch.float16)
+    cu_list = [0, 128, 128, 256]
+    h0 = (0.05 * torch.randn(3, 4, 128, 128)).to(torch.float16)
+    actual, actual_fs = _run_mega(q, k, v, g, beta, cu_list, h0, output_final_state=True)
+    exp0, exp_fs0 = _native_reference(q[:, :128], k[:, :128], v[:, :128], g[:, :128], beta[:, :128], None, h0[0:1], True)
+    exp2, exp_fs2 = _native_reference(q[:, 128:], k[:, 128:], v[:, 128:], g[:, 128:], beta[:, 128:], None, h0[2:3], True)
+    _assert_close("empty_seq_out_0", actual[:, :128], exp0)
+    _assert_close("empty_seq_out_2", actual[:, 128:], exp2)
+    _assert_close("empty_seq_fs_0", actual_fs[0:1], exp_fs0)
+    _assert_close("empty_seq_fs_1_passthrough", actual_fs[1:2], h0[1:2].float())
+    _assert_close("empty_seq_fs_2", actual_fs[2:3], exp_fs2)
+
+    # 2) Static padded token buffer: total_tokens=512, active cu_seqlens=[0, 64], num_matrices=1*H
+    qp, kp, vp, gp, bp = _make_inputs(512, 4, 2, seed=12, dtype=torch.float16)
+    out_pad, fs_pad = _run_mega(qp, kp, vp, gp, bp, [0, 64], output_final_state=True)
+    exp_pad, exp_fs_pad = _native_reference(qp[:, :64], kp[:, :64], vp[:, :64], gp[:, :64], bp[:, :64], None, None, True)
+    _assert_close("padded_64_out", out_pad[:, :64], exp_pad)
+    _assert_close("padded_64_fs", fs_pad, exp_fs_pad)
+
+
+def test_mega_chunk_gdn_rejects_mismatched_num_matrices_and_malformed_cu_seqlens():
+    custom_ops_lib = pytest.importorskip("custom_ops_lib")
+    device = torch.device("npu:0")
+    torch_npu.npu.set_device(device)
+
+    num_heads = 4
+    num_key_heads = 2
+    mask_lower, mask_full = custom_ops._mega_get_masks(device)
+    minus_id = custom_ops._mega_get_minus_identity(device, torch.float16)
+
+    # A) Host tiling rejection: num_matrices exceeds tight upper bound for (total_tokens=128, B=1) or non-multiple of H
+    q_s, k_s, v_s, g_s, b_s = [t.to(device) for t in _make_inputs(128, num_heads, num_key_heads, seed=21)]
+    cu_s = torch.tensor([0, 64], dtype=torch.int32, device=device)
+    h0_s = torch.zeros(1, num_heads, 128, 128, dtype=torch.float16, device=device)
+    for bad_num_matrices in (2048, 16 * num_heads, num_heads + 1):
+        with pytest.raises(RuntimeError):
+            custom_ops_lib.mega_chunk_gdn(
+                q_s, k_s, v_s, g_s, b_s, mask_lower, mask_full, minus_id, cu_s, h0_s, bad_num_matrices, False
+            )
+
+    # B) Kernel runtime defense: total_tokens=2048 allows 16 chunks at shape-only tiling,
+    #    while runtime cu_seqlens=[0, 64] only covers 1 chunk (backed by adjacent enticing GM values).
+    total_tokens = 2048
+    q, k, v, g, beta = [t.to(device) for t in _make_inputs(total_tokens, num_heads, num_key_heads, seed=22)]
+    h0 = torch.zeros(1, num_heads, 128, 128, dtype=torch.float16, device=device)
+    cu_backing = torch.tensor(
+        [0, 64] + [64 + 128 * i for i in range(1, 20)], dtype=torch.int32, device=device
+    )
+    cu_view = cu_backing[:2]  # contiguous 2-element view [0, 64] followed in GM by enticing offsets
+
+    for bad_cu in (
+        cu_view,  # 1 chunk in cu_seqlens vs 16 chunks in num_matrices
+        torch.tensor([-64, 1984], dtype=torch.int32, device=device),  # negative start
+        torch.tensor([0, 4096], dtype=torch.int32, device=device),  # exceeds total_tokens
+    ):
+        outputs = custom_ops_lib.mega_chunk_gdn(
+            q, k, v, g, beta, mask_lower, mask_full, minus_id, bad_cu, h0, 16 * num_heads, False
+        )
+        torch_npu.npu.synchronize()
+        # a_inv, h, final_state are zero-initialized in RegisterOps; kernel early-return must leave them all zeros
+        assert torch.count_nonzero(outputs[6]).item() == 0
+        assert torch.count_nonzero(outputs[9]).item() == 0
+        assert torch.count_nonzero(outputs[11]).item() == 0
+
+    # Non-monotonic cu_seqlens with B=2
+    h0_b2 = torch.zeros(2, num_heads, 128, 128, dtype=torch.float16, device=device)
+    bad_nonmono = torch.tensor([0, 256, 128], dtype=torch.int32, device=device)
+    outputs_nm = custom_ops_lib.mega_chunk_gdn(
+        q, k, v, g, beta, mask_lower, mask_full, minus_id, bad_nonmono, h0_b2, 16 * num_heads, False
+    )
+    torch_npu.npu.synchronize()
+    assert torch.count_nonzero(outputs_nm[6]).item() == 0
+    assert torch.count_nonzero(outputs_nm[9]).item() == 0
+
+    # C) Subsequent valid launch on the same stream must still produce exact reference results
+    valid_cu = torch.tensor([0, 2048], dtype=torch.int32, device=device)
+    valid_outputs = custom_ops_lib.mega_chunk_gdn(
+        q * (128 ** -0.5), k, v, g, beta, mask_lower, mask_full, minus_id, valid_cu, h0, 16 * num_heads, False
+    )
+    torch_npu.npu.synchronize()
+    expected, _ = _native_reference(q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu(), [0, 2048])
+    _assert_close("post_invalid_recovery", valid_outputs[0].cpu(), expected)
+
+
+def test_mega_chunk_gdn_npugraph_replay_tampering_and_recovery():
+    if not hasattr(torch_npu.npu, "NPUGraph"):
+        pytest.skip("torch_npu.npu.NPUGraph is unavailable")
+    custom_ops_lib = pytest.importorskip("custom_ops_lib")
+    device = torch.device("npu:0")
+    torch_npu.npu.set_device(device)
+
+    total_tokens = 512
+    num_heads = 4
+    num_key_heads = 2
+    num_matrices = 4 * num_heads
+    q, k, v, g, beta = [t.to(device) for t in _make_inputs(total_tokens, num_heads, num_key_heads, seed=25)]
+    q_scaled = q * (128 ** -0.5)
+    h0 = torch.zeros(2, num_heads, 128, 128, dtype=torch.float16, device=device)
+    mask_lower, mask_full = custom_ops._mega_get_masks(device)
+    minus_id = custom_ops._mega_get_minus_identity(device, torch.float16)
+    cu_cap = torch.tensor([0, 256, 512], dtype=torch.int32, device=device)
+
+    # Warmup before capture
+    _ = custom_ops_lib.mega_chunk_gdn(
+        q_scaled, k, v, g, beta, mask_lower, mask_full, minus_id, cu_cap, h0, num_matrices, False
+    )
+    torch_npu.npu.synchronize()
+
+    graph = torch_npu.npu.NPUGraph()
+    with torch_npu.npu.graph(graph):
+        captured_out = custom_ops_lib.mega_chunk_gdn(
+            q_scaled, k, v, g, beta, mask_lower, mask_full, minus_id, cu_cap, h0, num_matrices, False
+        )
+    torch_npu.npu.synchronize()
+
+    expected, _ = _native_reference(q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu(), [0, 256, 512])
+
+    # 1) Valid replay
+    graph.replay()
+    torch_npu.npu.synchronize()
+    _assert_close("npugraph_valid_replay", captured_out[0].cpu(), expected)
+
+    # 2) Tamper device-resident cu_seqlens without retiling and replay
+    for bad in ([0, 32, 64], [0, 384, 128], [-16, 256, 512], [0, 256, 2048]):
+        captured_out[0].zero_()
+        captured_out[6].zero_()
+        cu_cap.copy_(torch.tensor(bad, dtype=torch.int32, device=device))
+        graph.replay()
+        torch_npu.npu.synchronize()
+        assert torch.count_nonzero(captured_out[0]).item() == 0
+        assert torch.count_nonzero(captured_out[6]).item() == 0
+
+    # 3) Restore valid cu_seqlens and replay again
+    cu_cap.copy_(torch.tensor([0, 256, 512], dtype=torch.int32, device=device))
+    graph.replay()
+    torch_npu.npu.synchronize()
+    _assert_close("npugraph_restored_replay", captured_out[0].cpu(), expected)

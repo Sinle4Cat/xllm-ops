@@ -679,12 +679,69 @@ using pto::Stride;
 #define GDN_CHUNK_O_CALL chunk_o_kernel
 #endif
 
+AICORE inline bool IsValidVarlenCuSeqlensSchedule(
+    const __gm__ int32_t *cu_seqlens, int64_t batch_size, int64_t total_tokens,
+    uint32_t num_heads, uint32_t num_matrices, uint32_t chunk_size,
+    uint64_t max_bsnd_tokens = 0)
+{
+    if (cu_seqlens == nullptr || batch_size <= 0 ||
+        batch_size > 0xFFFFFFFFll || total_tokens <= 0 ||
+        total_tokens > 0xFFFFFFFFll || num_heads == 0 ||
+        num_heads > GDN_MAX_HEADS || chunk_size == 0 || chunk_size > GDN_C ||
+        num_matrices == 0) {
+        return false;
+    }
+    const uint32_t expected_chunks = num_matrices / num_heads;
+    if (expected_chunks * num_heads != num_matrices) {
+        return false;
+    }
+    const uint64_t max_tokens = static_cast<uint64_t>(total_tokens);
+    const uint64_t bsnd_tokens =
+        max_bsnd_tokens > 0 ? max_bsnd_tokens : max_tokens;
+    const uint64_t stride =
+        static_cast<uint64_t>(num_heads) * static_cast<uint64_t>(chunk_size);
+    if (bsnd_tokens > 0xFFFFFFFFull || (bsnd_tokens * stride) > 0xFFFFFFFFull) {
+        return false;
+    }
+    const int32_t raw_first = cu_seqlens[0];
+    if (raw_first < 0 || static_cast<uint64_t>(raw_first) > max_tokens) {
+        return false;
+    }
+    uint64_t seq_start = static_cast<uint64_t>(raw_first);
+    uint64_t total_chunks = 0;
+    const uint64_t expected_chunks64 = static_cast<uint64_t>(expected_chunks);
+    for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
+        const int32_t raw_end = cu_seqlens[seq_idx + 1];
+        if (raw_end < 0) {
+            return false;
+        }
+        const uint64_t seq_end = static_cast<uint64_t>(raw_end);
+        if (seq_end < seq_start || seq_end > max_tokens) {
+            return false;
+        }
+        const uint64_t seq_len = seq_end - seq_start;
+        const uint64_t seq_chunks =
+            (chunk_size == 128u)
+                ? ((seq_len + 127ull) >> 7)
+                : ((seq_len + static_cast<uint64_t>(chunk_size) - 1u) /
+                   static_cast<uint64_t>(chunk_size));
+        if (seq_chunks > expected_chunks64 - total_chunks) {
+            return false;
+        }
+        total_chunks += seq_chunks;
+        seq_start = seq_end;
+    }
+    return total_chunks == expected_chunks64;
+}
+
 template <bool WaitForKktReady = false, uint32_t ReadyGroupSize = 3>
 AICORE inline void mega_solve_tril(__gm__ ComputeT *out, __gm__ ComputeT *in, __gm__ ComputeT *minus_id, uint32_t matrix_size,
                                    uint32_t num_matrices, uint32_t num_bsnd_heads, __gm__ int32_t *cu_seqlens,
                                    uint32_t is_lower,
                                    __gm__ ComputeT *packed_workspace,
-                                   bool use_precomputed_m_neg = false)
+                                   bool use_precomputed_m_neg,
+                                   uint32_t num_seqs,
+                                   uint32_t max_tokens)
 {
 #ifdef MEGA_CHUNK_GDN_PRECOMPUTED_SOLVE_AUX
     constexpr bool PrecomputedAuxiliary = true;
@@ -697,7 +754,8 @@ AICORE inline void mega_solve_tril(__gm__ ComputeT *out, __gm__ ComputeT *in, __
     mk_solve::runKernelTriInvRecUnroll<ComputeT, float, GDN_C, 1, true,
                                        ComputeT>(
         out, in, minus_id, num_matrices, num_bsnd_heads, cu_seqlens,
-        is_lower, packed_workspace, use_precomputed_m_neg);
+        is_lower, packed_workspace, use_precomputed_m_neg, num_seqs,
+        max_tokens);
 #else
     if constexpr (WaitForKktReady) {
         mk_solve::runKernelTriInvRecUnroll<ComputeT, float, GDN_C,
@@ -705,7 +763,8 @@ AICORE inline void mega_solve_tril(__gm__ ComputeT *out, __gm__ ComputeT *in, __
                                            true, ComputeT, true,
                                            PrecomputedAuxiliary>(
             out, in, minus_id, num_matrices, num_bsnd_heads, cu_seqlens,
-            is_lower, packed_workspace, use_precomputed_m_neg);
+            is_lower, packed_workspace, use_precomputed_m_neg, num_seqs,
+            max_tokens);
         return;
     }
 #ifdef MEGA_CHUNK_GDN_SOLVE_TILES_PER_ITER
@@ -714,26 +773,29 @@ AICORE inline void mega_solve_tril(__gm__ ComputeT *out, __gm__ ComputeT *in, __
         ComputeT, false, PrecomputedAuxiliary>(out, in, minus_id,
                         num_matrices, num_bsnd_heads,
                         cu_seqlens, is_lower, packed_workspace,
-                        use_precomputed_m_neg);
+                        use_precomputed_m_neg, num_seqs, max_tokens);
 #else
     if (num_matrices <= get_block_num())
         mk_solve::runKernelTriInvRecUnroll<ComputeT, float, GDN_C, 1, true,
                                            ComputeT, false,
                                            PrecomputedAuxiliary>(
             out, in, minus_id, num_matrices, num_bsnd_heads, cu_seqlens,
-            is_lower, packed_workspace, use_precomputed_m_neg);
+            is_lower, packed_workspace, use_precomputed_m_neg, num_seqs,
+            max_tokens);
     else if (num_matrices <= 2u * get_block_num())
         mk_solve::runKernelTriInvRecUnroll<ComputeT, float, GDN_C, 2, true,
                                            ComputeT, false,
                                            PrecomputedAuxiliary>(
             out, in, minus_id, num_matrices, num_bsnd_heads, cu_seqlens,
-            is_lower, packed_workspace, use_precomputed_m_neg);
+            is_lower, packed_workspace, use_precomputed_m_neg, num_seqs,
+            max_tokens);
     else
         mk_solve::runKernelTriInvRecUnroll<ComputeT, float, GDN_C, 4, true,
                                            ComputeT, false,
                                            PrecomputedAuxiliary>(
             out, in, minus_id, num_matrices, num_bsnd_heads, cu_seqlens,
-            is_lower, packed_workspace, use_precomputed_m_neg);
+            is_lower, packed_workspace, use_precomputed_m_neg, num_seqs,
+            max_tokens);
 #endif
 #endif
 }
@@ -744,7 +806,8 @@ template <bool FuseGatedRmsNorm = false,
           bool EnableHoOverlap = true,
           bool LoadInitialStateCache = false,
           bool EnableKktSolvePipeline = false,
-          typename StateCacheT = float>
+          typename StateCacheT = float,
+          bool SkipEntryCuSeqlensValidation = false>
 AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr, GM_ADDR g_in_ptr, GM_ADDR beta_ptr,
                                     GM_ADDR msk_lower_ptr, GM_ADDR msk_full_ptr, GM_ADDR minus_id_ptr,
                                     GM_ADDR cu_seqlens_ptr, GM_ADDR o_ptr, GM_ADDR g_sum_ptr, GM_ADDR g_t_ptr,
@@ -770,9 +833,20 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     constexpr int32_t D = GDN_D;
     constexpr int32_t C = GDN_C;
 
-    if (num_key_heads == 0 || (static_cast<uint32_t>(H) % num_key_heads) != 0) {
+    if (H <= 0 || H > GDN_MAX_HEADS || num_key_heads == 0 ||
+        (static_cast<uint32_t>(H) % num_key_heads) != 0) {
         return;
     }
+    if constexpr (!SkipEntryCuSeqlensValidation) {
+        if (!IsValidVarlenCuSeqlensSchedule(
+                reinterpret_cast<const __gm__ int32_t *>(cu_seqlens_ptr),
+                batch_size, total_tokens, static_cast<uint32_t>(H),
+                num_matrices, static_cast<uint32_t>(C))) {
+            return;
+        }
+    }
+    const uint32_t solve_num_seqs = static_cast<uint32_t>(batch_size);
+    const uint32_t solve_max_tokens = static_cast<uint32_t>(total_tokens);
 
 #define GDN_STAGE_SYNC() SyncAllImpl<false>()
 
@@ -909,7 +983,8 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
             reinterpret_cast<__gm__ ComputeT *>(A_ptr),
             reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), num_matrices,
             static_cast<uint32_t>(H),
-            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
+            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
+            solve_num_seqs, solve_max_tokens);
         wy_a_input_ptr = reinterpret_cast<__gm__ ComputeT *>(A_ptr);
     } else {
 #endif
@@ -925,7 +1000,8 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                         num_matrices, H,
                         reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
                         1, reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
-                        use_precomputed_m_neg);
+                        use_precomputed_m_neg, solve_num_seqs,
+                        solve_max_tokens);
                 } else {
                     mega_solve_tril<true, 3>(
                         reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
@@ -934,7 +1010,8 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                         num_matrices, H,
                         reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
                         1, reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
-                        use_precomputed_m_neg);
+                        use_precomputed_m_neg, solve_num_seqs,
+                        solve_max_tokens);
                 }
             } else {
                 mega_solve_tril<false>(
@@ -944,7 +1021,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                     num_matrices, H,
                     reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), 1,
                     reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
-                    use_precomputed_m_neg);
+                    use_precomputed_m_neg, solve_num_seqs, solve_max_tokens);
             }
         } else {
             mega_solve_tril<false>(
@@ -954,7 +1031,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                 num_matrices, H,
                 reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), 1,
                 reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
-                use_precomputed_m_neg);
+                use_precomputed_m_neg, solve_num_seqs, solve_max_tokens);
         }
 #ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
     }
@@ -969,7 +1046,8 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
         reinterpret_cast<__gm__ ComputeT *>(o_ptr),
         reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr), num_matrices,
         static_cast<uint32_t>(H),
-        reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
+        reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
+        solve_num_seqs, solve_max_tokens);
 #endif
     GDN_STAGE_SYNC();
     return;
