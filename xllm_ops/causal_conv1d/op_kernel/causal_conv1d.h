@@ -841,11 +841,22 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
                 LocalTensor<PackedQkvT> outSlotPacked = outPacked[outSlot * MAX_BLOCK_DIM];
 
                 if (useFastVecNorm) {
-                    // Pure-FP32 1-pass L2Norm using VBRCB + stride-0 VMUL:
-                    // eliminates redundant BF16/FP32 Cast passes, multi-pass Broadcast,
-                    // and 4096-elem VDIV.f32.
+                    if (t >= 2) {
+                        WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+                    }
+                    // Preserve post-SiLU BF16 boundary before Q/K L2Norm and V output
+                    // to match PreparePackedQkvOutput and public BF16 contract semantics.
+                    Cast(outSlotT, currF, RoundMode::CAST_RINT, baseDim);
+                    PipeBarrier<PIPE_V>();
+
+                    // 1-pass vector L2Norm using VBRCB + stride-0 VMUL:
+                    // eliminates multi-pass Broadcast and 4096-elem VDIV.f32.
                     const int32_t localOffset = qkStart - channelStart;
+                    const int32_t qkElems = totalHeadCount * headDim;
                     LocalTensor<float> headF = currF[localOffset];
+                    Cast(headF, outSlotT[localOffset], RoundMode::CAST_NONE, qkElems);
+                    PipeBarrier<PIPE_V>();
+
                     Mul(s0, headF, headF, 64, totalHeadCount, reduceParams);
                     PipeBarrier<PIPE_V>();
                     MulAddDst(s0, headF[64], headF[64], 64, totalHeadCount, reduceParams);
@@ -871,19 +882,29 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
                     const uint32_t srcShape[2] = {static_cast<uint32_t>(totalHeadCount), 1u};
                     Broadcast<float, 2, 1, false>(s0, sumF, dstShape, srcShape);
                     PipeBarrier<PIPE_V>();
-                    Mul(headF, headF, s0, totalHeadCount * 128);
+                    Mul(headF, headF, s0, qkElems);
 #endif
                     PipeBarrier<PIPE_V>();
-                    if (t >= 2) {
-                        WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+                    Cast(outSlotT[localOffset], headF, RoundMode::CAST_RINT, qkElems);
+                    PipeBarrier<PIPE_V>();
+
+                    if constexpr (IsSameType<PackedQkvT, half>::value) {
+                        Cast(currF, outSlotT, RoundMode::CAST_NONE, baseDim);
+                        PipeBarrier<PIPE_V>();
+                        Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
                     }
-                    Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
                 } else {
                     if (t >= 2) {
                         WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
                     }
                     if (totalHeadCount == 0) {
-                        Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
+                        Cast(outSlotT, currF, RoundMode::CAST_RINT, baseDim);
+                        if constexpr (IsSameType<PackedQkvT, half>::value) {
+                            PipeBarrier<PIPE_V>();
+                            Cast(currF, outSlotT, RoundMode::CAST_NONE, baseDim);
+                            PipeBarrier<PIPE_V>();
+                            Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
+                        }
                     } else {
                         Cast(outSlotT, currF, RoundMode::CAST_RINT, baseDim);
                         PipeBarrier<PIPE_V>();
