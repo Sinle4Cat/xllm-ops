@@ -1852,6 +1852,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
       // a zero tile so later full-width vector math and workspace stores still
       // observe proper padding semantics.
       TEXPANDS(k_ub, 0.0f);
+      pipe_barrier(PIPE_V);
       TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
     }
 
@@ -1943,6 +1944,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
         // explicitly zero-padded so the remainder of the recurrence logic can
         // run in full-tile form without special-casing every later step.
         TEXPANDS(u_ub, 0.0f);
+        pipe_barrier(PIPE_V);
         TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
       }
 #if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
@@ -2188,6 +2190,15 @@ AICORE void GDN_CHUNK_H_KERNEL(
             next_valid - static_cast<int64_t>(vid) * HalfC);
         if (next_valid_rows < 0) next_valid_rows = 0;
         if (next_valid_rows > HalfC) next_valid_rows = HalfC;
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        // On ragged tail prefetches, PIPE_V writes K_UB_HALF (TFILLPAD_INPLACE
+        // or zero synthesis) before the next MTE2->V sync; ensure prior MTE3
+        // k_tilde store has finished reading K_UB_HALF.
+        if (next_valid_rows != HalfC) {
+          set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+          wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
+#endif
 
         int64_t nk_off =
             (next_start * Hg + head_g) * D + vid * HalfC * BSND_K_STRIDE;
@@ -2224,6 +2235,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
           // chunk may have no rows in this stripe even though the other stripe
           // is still active.
           TEXPANDS(k_ub, 0.0f);
+          pipe_barrier(PIPE_V);
           TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
         }
 

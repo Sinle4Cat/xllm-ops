@@ -2731,7 +2731,9 @@ AICORE void GDN_CHUNK_O_KERNEL(
     const int64_t bos = static_cast<int64_t>(cu_seqlens[0]);
     const int64_t eos = static_cast<int64_t>(cu_seqlens[1]);
     const int64_t slen = eos - bos;
-#if defined(GDN_A5_KERNEL) && \
+#if defined(MEGA_CHUNK_GDN_A5_PACKED_WUV)
+    constexpr int32_t v_row_stride = HiddenSize;
+#elif defined(GDN_A5_KERNEL) && \
     defined(MEGA_CHUNK_GDN_A5_HO_OVERLAP)
     constexpr int32_t v_row_stride = HiddenSize;
 #else
@@ -2772,7 +2774,21 @@ AICORE void GDN_CHUNK_O_KERNEL(
           (chunk_token_start * static_cast<int64_t>(Hg) +
            head_group) *
           static_cast<int64_t>(HiddenSize);
-#if defined(GDN_A5_KERNEL) && \
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+      const int64_t v_offset =
+          use_chunk_packed_wuv
+              ? ((ci * static_cast<int64_t>(H) + head_idx) *
+                 static_cast<int64_t>(ChunkSize) * HiddenSize)
+              : ((static_cast<int64_t>(head_idx) * total_tokens +
+                  chunk_token_start) *
+                 static_cast<int64_t>(HiddenSize));
+#else
+      const int64_t v_offset =
+          (static_cast<int64_t>(head_idx) * total_tokens +
+           chunk_token_start) * static_cast<int64_t>(HiddenSize);
+#endif
+#elif defined(GDN_A5_KERNEL) && \
     defined(MEGA_CHUNK_GDN_A5_HO_OVERLAP)
       const int64_t v_offset =
           (static_cast<int64_t>(head_idx) * total_tokens +
