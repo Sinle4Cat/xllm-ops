@@ -605,10 +605,19 @@ AICORE PTO_INLINE void kkt_kernel(
 
         UbDN<float, HalfChunk, 1, HalfChunk, 1> gate_rows_col;
         TASSIGN(gate_rows_col, GRUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+        UbND<float, HalfChunk, 8, HalfChunk, 8> gate_row_blocks;
+        TASSIGN(gate_row_blocks, GroupKkTmpUbAddr);
+        TROWEXPAND(gate_row_blocks, gate_rows_col);
+        pipe_barrier(PIPE_V);
+        gdn_sync::RowSubColFp32<HalfChunk, ChunkSize>(
+            coeff_ub, gate_row_blocks, g_c_ub);
+#else
         TCOLEXPAND(g_c_2d_ub, g_c_ub);
         pipe_barrier(PIPE_V);
         TROWEXPANDSUB(
             coeff_ub, gate_rows_col, g_c_2d_ub, row_expand_tmp);
+#endif
         pipe_barrier(PIPE_V);
         TMINS(coeff_ub, coeff_ub, 0.0f);
         pipe_barrier(PIPE_V);
@@ -1198,10 +1207,19 @@ AICORE PTO_INLINE void kkt_kernel(
         UbDN<float, HalfChunk, 1,
              HalfChunk, 1> g_r_ub_temp;
         TASSIGN(g_r_ub_temp, GRUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+        UbND<float, HalfChunk, 8, HalfChunk, 8> g_r_blocks_ub;
+        TASSIGN(g_r_blocks_ub, GR2dUbAddr);
+        TROWEXPAND(g_r_blocks_ub, g_r_ub_temp);
+        pipe_barrier(PIPE_V);
+        gdn_sync::RowSubColFp32<HalfChunk, ChunkSize>(
+            coeff_ub, g_r_blocks_ub, g_c_ub);
+#else
         TROWEXPAND(g_r_2d_ub, g_r_ub_temp);  // g_r_2d[i,j] = g_v[i] for all j
         TCOLEXPAND(g_c_2d_ub, g_c_ub);       // g_c_2d[i,j] = g[j] for all i
         pipe_barrier(PIPE_V);
         TSUB(coeff_ub, g_r_2d_ub, g_c_2d_ub);  // coeff[i,j] = g_v[i] - g[j]
+#endif
         pipe_barrier(PIPE_V);
         TMINS(coeff_ub, coeff_ub, 0.0f);        // clamp to ≤ 0 (coeff will be ≤ 1 after exp)
         pipe_barrier(PIPE_V);

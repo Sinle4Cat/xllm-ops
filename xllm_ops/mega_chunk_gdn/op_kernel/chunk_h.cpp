@@ -610,11 +610,20 @@ AICORE PTO_INLINE void paired_vec_front(
 
   TileUbDataDN<float, HalfC, 1, HalfC, 1> coeff_col_ub;
   TASSIGN(coeff_col_ub, CoeffUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+  pipe_barrier(PIPE_V);
+  TileUbDataND<float, HalfC, 8, HalfC, 8> coeff_blocks_ub;
+  TASSIGN(coeff_blocks_ub, UUbAddr);
+  TROWEXPAND(coeff_blocks_ub, coeff_col_ub);
+  pipe_barrier(PIPE_V);
+  TROWEXPANDMUL(k_ub, k_ub, coeff_blocks_ub);
+#else
   TileUbDataND<float, HalfC, D, HalfC, D> coeff_2d_ub;
   TASSIGN(coeff_2d_ub, UUbAddr);
   TROWEXPAND(coeff_2d_ub, coeff_col_ub);
   pipe_barrier(PIPE_V);
   TMUL(k_ub, k_ub, coeff_2d_ub);
+#endif
   pipe_barrier(PIPE_V);
   TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
   TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);
@@ -1876,6 +1885,17 @@ AICORE void chunk_h_kernel(
 
       TileUbDataDN<float, HalfC, 1, HalfC, 1> coeff_col_ub;
       TASSIGN(coeff_col_ub, COEFF_UB);
+#if defined(PTO_NPU_ARCH_A2A3)
+      pipe_barrier(PIPE_V);
+      TileUbDataND<float, HalfC, 8, HalfC, 8> coeff_blocks_ub;
+      TASSIGN(coeff_blocks_ub, U_UB);
+      // Broadcast one decay scalar per token row to [HalfC, 8] via VBRCB
+      // (zero V->S scalar readback), then scale K via stride-0 row-broadcast.
+      TROWEXPAND(coeff_blocks_ub, coeff_col_ub);
+      pipe_barrier(PIPE_V);
+      // `k_ub` now holds k_tilde = exp(g_last - g_i) * K_i.
+      TROWEXPANDMUL(k_ub, k_ub, coeff_blocks_ub);
+#else
       TileUbDataND<float, HalfC, D, HalfC, D> coeff_2d_ub;
       TASSIGN(coeff_2d_ub, U_UB);
       // Broadcast one decay scalar per token row across the D feature columns:
@@ -1884,6 +1904,7 @@ AICORE void chunk_h_kernel(
       pipe_barrier(PIPE_V);
       // `k_ub` now holds k_tilde = exp(g_last - g_i) * K_i.
       TMUL(k_ub, k_ub, coeff_2d_ub);
+#endif
       pipe_barrier(PIPE_V);
       TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
       TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);

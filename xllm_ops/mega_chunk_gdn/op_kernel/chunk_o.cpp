@@ -1106,17 +1106,27 @@ AICORE inline void PublishGatedQKTile(
     TMOV(g_rows, g_rows_source);
 
     if (pipeline_bottom_quarters) {
-      UbND<float, QuarterChunk, ChunkSize> row_gates;
-      TASSIGN(row_gates, QKUbAddr);
       UbDN<float, QuarterChunk, 1> row_gates_col;
       TASSIGN(row_gates_col, row_gate_addr);
       UbND<float, QuarterChunk, ChunkSize> coefficients;
       TASSIGN(coefficients, CoeffUbAddr);
       UbND<float, QuarterChunk, ChunkSize> causal_mask;
       TASSIGN(causal_mask, MskUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+      pipe_barrier(PIPE_V);
+      UbND<float, QuarterChunk, 8> row_gate_blocks;
+      TASSIGN(row_gate_blocks, QKUbAddr);
+      TROWEXPAND(row_gate_blocks, row_gates_col);
+      pipe_barrier(PIPE_V);
+      gdn_sync::RowSubColFp32<QuarterChunk, ChunkSize>(
+          coefficients, row_gate_blocks, g_all);
+#else
+      UbND<float, QuarterChunk, ChunkSize> row_gates;
+      TASSIGN(row_gates, QKUbAddr);
       TROWEXPAND(row_gates, row_gates_col);
       TCOLEXPAND(coefficients, g_all);
       TSUB(coefficients, row_gates, coefficients);
+#endif
       pipe_barrier(PIPE_V);
       TMINS(coefficients, coefficients, 0.0f);
       pipe_barrier(PIPE_V);
@@ -1125,17 +1135,27 @@ AICORE inline void PublishGatedQKTile(
       TMUL(coefficients, coefficients, causal_mask);
       pipe_barrier(PIPE_V);
     } else {
-      UbND<float, HalfChunk, ChunkSize> row_gates;
-      TASSIGN(row_gates, QKUbAddr);
       UbDN<float, HalfChunk, 1> row_gates_col;
       TASSIGN(row_gates_col, row_gate_addr);
       UbND<float, HalfChunk, ChunkSize> coefficients;
       TASSIGN(coefficients, CoeffUbAddr);
       UbND<float, HalfChunk, ChunkSize> causal_mask;
       TASSIGN(causal_mask, MskUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+      pipe_barrier(PIPE_V);
+      UbND<float, HalfChunk, 8> row_gate_blocks;
+      TASSIGN(row_gate_blocks, QKUbAddr);
+      TROWEXPAND(row_gate_blocks, row_gates_col);
+      pipe_barrier(PIPE_V);
+      gdn_sync::RowSubColFp32<HalfChunk, ChunkSize>(
+          coefficients, row_gate_blocks, g_all);
+#else
+      UbND<float, HalfChunk, ChunkSize> row_gates;
+      TASSIGN(row_gates, QKUbAddr);
       TROWEXPAND(row_gates, row_gates_col);
       TCOLEXPAND(coefficients, g_all);
       TSUB(coefficients, row_gates, coefficients);
+#endif
       pipe_barrier(PIPE_V);
       TMINS(coefficients, coefficients, 0.0f);
       pipe_barrier(PIPE_V);
@@ -1286,9 +1306,19 @@ AICORE inline void PublishGatedQKTile(
           MskUbAddr +
               QuarterChunk * ChunkSize *
                   static_cast<int32_t>(sizeof(float)));
+#if defined(PTO_NPU_ARCH_A2A3)
+      pipe_barrier(PIPE_V);
+      UbND<float, QuarterChunk, 8> row_gate_blocks;
+      TASSIGN(row_gate_blocks, QKUbAddr);
+      TROWEXPAND(row_gate_blocks, row_gates_col);
+      pipe_barrier(PIPE_V);
+      gdn_sync::RowSubColFp32<QuarterChunk, ChunkSize>(
+          second_coefficients, row_gate_blocks, g_all);
+#else
       TROWEXPAND(row_gates, row_gates_col);
       TCOLEXPAND(second_coefficients, g_all);
       TSUB(second_coefficients, row_gates, second_coefficients);
+#endif
       pipe_barrier(PIPE_V);
       TMINS(second_coefficients, second_coefficients, 0.0f);
       pipe_barrier(PIPE_V);
@@ -1618,13 +1648,22 @@ AICORE inline void ConsumeQKVTile(
     UbND<float, HalfChunk, HiddenSize> qs_fp32;
     TASSIGN(qs_fp32, QSUbAddr);
     TCVT(qs_fp32, qs_bf16, pto::RoundMode::CAST_NONE);
-    UbND<float, HalfChunk, HiddenSize> expanded_gates;
-    TASSIGN(expanded_gates, CoeffUbAddr);
     UbDN<float, HalfChunk, 1> row_gates_col;
     TASSIGN(row_gates_col, row_gate_addr);
+#if defined(PTO_NPU_ARCH_A2A3)
+    pipe_barrier(PIPE_V);
+    UbND<float, HalfChunk, 8> row_gate_blocks;
+    TASSIGN(row_gate_blocks, CoeffUbAddr);
+    TROWEXPAND(row_gate_blocks, row_gates_col);
+    pipe_barrier(PIPE_V);
+    TROWEXPANDMUL(qs_fp32, qs_fp32, row_gate_blocks);
+#else
+    UbND<float, HalfChunk, HiddenSize> expanded_gates;
+    TASSIGN(expanded_gates, CoeffUbAddr);
     TROWEXPAND(expanded_gates, row_gates_col);
     pipe_barrier(PIPE_V);
     TMUL(qs_fp32, qs_fp32, expanded_gates);
+#endif
 
 #ifdef MEGA_CHUNK_GDN_A5_GROUP_QK_DIRECTED_SYNC
     GroupWait<DirectedSync, PIPE_MTE2>(qkv_ready_flag);
@@ -3224,13 +3263,23 @@ AICORE void GDN_CHUNK_O_KERNEL(
         TMOV(g_v_ub, g_ub_temp_0);
 
         // Broadcast g_row into [C/2 × C] and g_col into [C/2 × C]
-        UbND<float, HalfChunk, ChunkSize> g_r_2d;
-        TASSIGN(g_r_2d, QSUbAddr);
         UbDN<float, HalfChunk, 1> g_v_col;
         TASSIGN(g_v_col, GvUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+        pipe_barrier(PIPE_V);
+        UbND<float, HalfChunk, 8> g_r_blocks;
+        TASSIGN(g_r_blocks, QSUbAddr);
+        TROWEXPAND(g_r_blocks, g_v_col);
+        pipe_barrier(PIPE_V);
+        gdn_sync::RowSubColFp32<HalfChunk, ChunkSize>(
+            coeff_ub, g_r_blocks, g_ub);
+#else
+        UbND<float, HalfChunk, ChunkSize> g_r_2d;
+        TASSIGN(g_r_2d, QSUbAddr);
         TROWEXPAND(g_r_2d, g_v_col);       // g_r_2d[i,j] = g_row[i]
         TCOLEXPAND(coeff_ub, g_ub);        // coeff[i,j] = g_col[j]
         TSUB(coeff_ub, g_r_2d, coeff_ub);  // d = g_row - g_col
+#endif
         pipe_barrier(PIPE_V);
         TMINS(coeff_ub, coeff_ub, 0.0f);
         pipe_barrier(PIPE_V);
@@ -3319,13 +3368,22 @@ AICORE void GDN_CHUNK_O_KERNEL(
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       TCVT(qs_ub, qs_ub_half, pto::RoundMode::CAST_NONE);
-      UbND<float, HalfChunk, HiddenSize> g_exp_2d;
-      TASSIGN(g_exp_2d, CoeffUbAddr);
       UbDN<float, HalfChunk, 1> g_v_col2;
       TASSIGN(g_v_col2, GvUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+      pipe_barrier(PIPE_V);
+      UbND<float, HalfChunk, 8> g_exp_blocks;
+      TASSIGN(g_exp_blocks, CoeffUbAddr);
+      TROWEXPAND(g_exp_blocks, g_v_col2);
+      pipe_barrier(PIPE_V);
+      TROWEXPANDMUL(qs_ub, qs_ub, g_exp_blocks);
+#else
+      UbND<float, HalfChunk, HiddenSize> g_exp_2d;
+      TASSIGN(g_exp_2d, CoeffUbAddr);
       TROWEXPAND(g_exp_2d, g_v_col2);    // broadcast exp(g_row) across columns
       pipe_barrier(PIPE_V);
       TMUL(qs_ub, qs_ub, g_exp_2d);      // QS_gated = QS * exp(g_row)
+#endif
 
       // ── Wait for Cube→Vec flag 2: QKV ready ─────────────────────────
       wait_flag_dev(2);
@@ -3811,13 +3869,23 @@ AICORE void GDN_CHUNK_O_KERNEL(
                               static_cast<int32_t>(sizeof(float)));
               TMOV(g_v_ub, g_ub_temp_v);
 
-              UbND<float, HalfChunk, ChunkSize> g_r_2d_v;
-              TASSIGN(g_r_2d_v, QSUbAddr);
               UbDN<float, HalfChunk, 1> g_v_col_v;
               TASSIGN(g_v_col_v, GvUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+              pipe_barrier(PIPE_V);
+              UbND<float, HalfChunk, 8> g_r_blocks_v;
+              TASSIGN(g_r_blocks_v, QSUbAddr);
+              TROWEXPAND(g_r_blocks_v, g_v_col_v);
+              pipe_barrier(PIPE_V);
+              gdn_sync::RowSubColFp32<HalfChunk, ChunkSize>(
+                  coeff_ub, g_r_blocks_v, g_ub);
+#else
+              UbND<float, HalfChunk, ChunkSize> g_r_2d_v;
+              TASSIGN(g_r_2d_v, QSUbAddr);
               TROWEXPAND(g_r_2d_v, g_v_col_v);
               TCOLEXPAND(coeff_ub, g_ub);
               TSUB(coeff_ub, g_r_2d_v, coeff_ub);  // d = g_row - g_col
+#endif
               pipe_barrier(PIPE_V);
               TMINS(coeff_ub, coeff_ub, 0.0f);
               pipe_barrier(PIPE_V);
@@ -3931,13 +3999,22 @@ AICORE void GDN_CHUNK_O_KERNEL(
               wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
               TCVT(qs_ub, qs_ub_half, pto::RoundMode::CAST_NONE);  // ComputeT→float for Vec math
 
-              UbND<float, HalfChunk, HiddenSize> g_exp_2d_v;
-              TASSIGN(g_exp_2d_v, CoeffUbAddr);
               UbDN<float, HalfChunk, 1> g_v_col2_v;
               TASSIGN(g_v_col2_v, GvUbAddr);
+#if defined(PTO_NPU_ARCH_A2A3)
+              pipe_barrier(PIPE_V);
+              UbND<float, HalfChunk, 8> g_exp_blocks_v;
+              TASSIGN(g_exp_blocks_v, CoeffUbAddr);
+              TROWEXPAND(g_exp_blocks_v, g_v_col2_v);
+              pipe_barrier(PIPE_V);
+              TROWEXPANDMUL(qs_ub, qs_ub, g_exp_blocks_v);
+#else
+              UbND<float, HalfChunk, HiddenSize> g_exp_2d_v;
+              TASSIGN(g_exp_2d_v, CoeffUbAddr);
               TROWEXPAND(g_exp_2d_v, g_v_col2_v);
               pipe_barrier(PIPE_V);
               TMUL(qs_ub, qs_ub, g_exp_2d_v);
+#endif
 
               wait_flag_dev(qkv_ready_flag);
 

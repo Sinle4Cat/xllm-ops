@@ -113,4 +113,39 @@ AICORE inline void FreeVecGm(uint16_t config)
     ffts_cross_core_sync(PIPE_FIX, config);
 #endif
 }
+
+#if defined(PTO_NPU_ARCH_A2A3)
+// Computes dst[r, c] = row_blocks[r, 0] - col_row[c] for all r in [0, Rows),
+// c in [0, Cols), where row_blocks is a [Rows, 8] FP32 tile produced by
+// TROWEXPAND (VBRCB) from a [Rows, 1] column vector. Avoids both scalar V->S
+// TROWEXPAND flushes and full-matrix TCOLEXPAND materialization on DAV_C220.
+template <int32_t Rows, int32_t Cols, typename TileDst, typename TileRowBlocks,
+          typename TileCol>
+__tf__ PTO_INTERNAL void RowSubColFp32(TileDst &dst,
+                                       TileRowBlocks &row_blocks,
+                                       TileCol &col_row)
+{
+#if defined(__DAV_C220_VEC__)
+    static_assert(Rows > 0 && Rows <= 255 && (Cols % 64) == 0,
+                  "RowSubColFp32 requires 1..255 rows and 64-aligned cols.");
+    __ubuf__ float *dst_ptr = reinterpret_cast<__ubuf__ float *>(
+        __cce_get_tile_ptr(dst.data()));
+    __ubuf__ float *row_ptr = reinterpret_cast<__ubuf__ float *>(
+        __cce_get_tile_ptr(row_blocks.data()));
+    __ubuf__ float *col_ptr = reinterpret_cast<__ubuf__ float *>(
+        __cce_get_tile_ptr(col_row.data()));
+    constexpr uint8_t kDstRepStride = static_cast<uint8_t>(Cols / 8);
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    for (int32_t c = 0; c < Cols; c += 64) {
+        vsub(dst_ptr + c, row_ptr, col_ptr + c, static_cast<uint8_t>(Rows),
+             1, 0, 1, kDstRepStride, 1, 0);
+    }
+#else
+    (void)dst;
+    (void)row_blocks;
+    (void)col_row;
+#endif
+}
+#endif
 }  // namespace gdn_sync
