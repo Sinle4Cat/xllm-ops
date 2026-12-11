@@ -411,6 +411,11 @@ AICORE inline void StoreChunkOutput(
       output_public;
   TASSIGN(output_public, OutputPublicAddr);
 
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  if constexpr (!FuseGatedRmsNorm) {
+    TCVT(output_compute, output_fp32, pto::RoundMode::CAST_NONE);
+  }
+#else
   // Match the standalone MegaChunkGdn compute boundary before scaling.
 #if defined(PTO_NPU_ARCH_A5)
   // The caller has just produced output_fp32 with TADD.  C220's compiler
@@ -419,6 +424,7 @@ AICORE inline void StoreChunkOutput(
   pipe_barrier(PIPE_V);
 #endif
   TCVT(output_compute, output_fp32, pto::RoundMode::CAST_NONE);
+#endif
 
   if constexpr (FuseGatedRmsNorm) {
     {
@@ -444,6 +450,13 @@ AICORE inline void StoreChunkOutput(
     }
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    // Stay in FP32 directly from TADD into OutputScale and NormalizeRmsRows,
+    // eliminating 6 redundant 8192-element FP32<->FP16<->BF16 TCVT roundtrips.
+    pipe_barrier(PIPE_V);
+    TMULS(output_fp32, output_fp32, OutputScale);
+    pipe_barrier(PIPE_V);
+#else
     pipe_barrier(PIPE_V);
     TCVT(output_fp32, output_compute, pto::RoundMode::CAST_NONE);
     pipe_barrier(PIPE_V);
@@ -460,6 +473,7 @@ AICORE inline void StoreChunkOutput(
       pipe_barrier(PIPE_V);
       TCVT(output_fp32, output_public, pto::RoundMode::CAST_NONE);
     }
+#endif
 
     NormalizeRmsRows<HiddenSize, HalfChunk, OutputFp32Addr, SquareAddr,
                      ReduceTmpAddr, RowSumAddr, RowRstdAddr>();
