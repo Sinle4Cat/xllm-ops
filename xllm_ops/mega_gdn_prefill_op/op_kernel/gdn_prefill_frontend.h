@@ -53,6 +53,19 @@ struct GdnPrefillFrontendTilingData {
 namespace gdn_prefill_frontend {
 
 template <typename T, uint32_t dstN, uint32_t dstM = 1>
+__aicore__ inline void CopyGmToUbNoClear(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src,
+                                         uint32_t realSrcN = 1, uint32_t maskShapeM = dstM,
+                                         uint32_t maskShapeN = dstN, T padValue = T(0))
+{
+    const bool isPad = maskShapeN != dstN;
+    AscendC::DataCopyExtParams params(maskShapeM, maskShapeN * sizeof(T),
+                                      (realSrcN - maskShapeN) * sizeof(T),
+                                      (dstN - maskShapeN) * sizeof(T) / 32, 0);
+    AscendC::DataCopyPadExtParams<T> padParams(isPad, 0, 0, padValue);
+    AscendC::DataCopyPad(dst, src, params, padParams);
+}
+
+template <typename T, uint32_t dstN, uint32_t dstM = 1>
 __aicore__ inline void CopyGmToUb(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src,
                                   uint32_t realSrcN = 1, uint32_t maskShapeM = dstM,
                                   uint32_t maskShapeN = dstN, T padValue = T(0))
@@ -63,12 +76,7 @@ __aicore__ inline void CopyGmToUb(AscendC::LocalTensor<T> dst, AscendC::GlobalTe
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(7);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(7);
     }
-    const bool isPad = maskShapeN != dstN;
-    AscendC::DataCopyExtParams params(maskShapeM, maskShapeN * sizeof(T),
-                                      (realSrcN - maskShapeN) * sizeof(T),
-                                      (dstN - maskShapeN) * sizeof(T) / 32, 0);
-    AscendC::DataCopyPadExtParams<T> padParams(isPad, 0, 0, padValue);
-    AscendC::DataCopyPad(dst, src, params, padParams);
+    CopyGmToUbNoClear<T, dstN, dstM>(dst, src, realSrcN, maskShapeM, maskShapeN, padValue);
 }
 
 template <typename T, uint32_t srcN, uint32_t srcM = 1>
@@ -541,28 +549,42 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
         return;
     }
     constexpr int32_t kVectorWidth = 64;
-    constexpr int32_t kRowsPerTile = 16;
+    constexpr int32_t kRowsPerTile = 32;
     constexpr int32_t kTileElements = kRowsPerTile * kVectorWidth;
 
     const int32_t taskId = VectorTaskId();
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 98304);
+    pipe.InitBuffer(ub, 143360);
 
     auto aLog = ub.GetWithOffset<float>(kVectorWidth, 0);
     auto dtBias = ub.GetWithOffset<float>(kVectorWidth, 256);
     auto negExpARows = ub.GetWithOffset<float>(kTileElements, 512);
-    auto dtBiasRows = ub.GetWithOffset<float>(kTileElements, 4608);
-    auto aBf16 = ub.GetWithOffset<bfloat16_t>(kTileElements, 8704);
-    auto bBf16 = ub.GetWithOffset<bfloat16_t>(kTileElements, 10752);
-    auto x = ub.GetWithOffset<float>(kTileElements, 12800);
-    auto betaX = ub.GetWithOffset<float>(kTileElements, 16896);
-    auto absX = ub.GetWithOffset<float>(kTileElements, 20992);
-    auto tmp = ub.GetWithOffset<float>(kTileElements, 25088);
-    auto betaFp32 = ub.GetWithOffset<float>(kTileElements, 29184);
-    auto betaRounded = ub.GetWithOffset<bfloat16_t>(kTileElements, 33280);
-    auto cmpMask = ub.GetWithOffset<uint8_t>(kTileElements, 35328);
-    auto sigmoidTmp = ub.GetWithOffset<uint8_t>(32768, 36352);
+    auto dtBiasRows = ub.GetWithOffset<float>(kTileElements, 8704);
+    AscendC::LocalTensor<bfloat16_t> aBf16[2] = {
+        ub.GetWithOffset<bfloat16_t>(kTileElements, 16896),
+        ub.GetWithOffset<bfloat16_t>(kTileElements, 20992),
+    };
+    AscendC::LocalTensor<bfloat16_t> bBf16[2] = {
+        ub.GetWithOffset<bfloat16_t>(kTileElements, 25088),
+        ub.GetWithOffset<bfloat16_t>(kTileElements, 29184),
+    };
+    AscendC::LocalTensor<float> gOut[2] = {
+        ub.GetWithOffset<float>(kTileElements, 33280),
+        ub.GetWithOffset<float>(kTileElements, 41472),
+    };
+    AscendC::LocalTensor<bfloat16_t> betaOut[2] = {
+        ub.GetWithOffset<bfloat16_t>(kTileElements, 49664),
+        ub.GetWithOffset<bfloat16_t>(kTileElements, 53760),
+    };
+    auto x = ub.GetWithOffset<float>(kTileElements, 57856);
+    auto betaX = ub.GetWithOffset<float>(kTileElements, 66048);
+    auto absX = ub.GetWithOffset<float>(kTileElements, 74240);
+    auto tmp = ub.GetWithOffset<float>(kTileElements, 82432);
+    auto betaFp32 = ub.GetWithOffset<float>(kTileElements, 90624);
+    auto onePlusY = ub.GetWithOffset<float>(kTileElements, 98816);
+    auto cmpMask = ub.GetWithOffset<uint8_t>(kTileElements, 107008);
+    auto sigmoidTmp = ub.GetWithOffset<uint8_t>(32768, 109056);
 
     AscendC::GlobalTensor<float> aLogGm;
     AscendC::GlobalTensor<float> dtBiasGm;
@@ -577,19 +599,22 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
     gGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gPtr));
     betaGm.SetGlobalBuffer(reinterpret_cast<__gm__ BetaT *>(betaPtr));
 
+    // Zero all MTE2 destination buffers once before the loop so padded columns
+    // [numHeads..kVectorWidth) remain clean without per-tile Duplicate + V->MTE2 stalls.
     AscendC::Duplicate(aLog, 0.0f, kVectorWidth);
     AscendC::Duplicate(dtBias, 0.0f, kVectorWidth);
+    AscendC::Duplicate(aBf16[0], bfloat16_t(0.0f), kTileElements);
+    AscendC::Duplicate(aBf16[1], bfloat16_t(0.0f), kTileElements);
+    AscendC::Duplicate(bBf16[0], bfloat16_t(0.0f), kTileElements);
+    AscendC::Duplicate(bBf16[1], bfloat16_t(0.0f), kTileElements);
     AscendC::PipeBarrier<PIPE_V>();
-    // For a full 64-head row CopyGmToUb does not enter its padding path, so
-    // it does not emit the V->MTE2 dependency used by partial rows.  Order
-    // these loads after the initialization writes explicitly on all archs
-    // (A2/A3/A5); otherwise MTE2 can race Vector Duplicate at numHeads == 64.
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(7);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(7);
-    CopyGmToUb<float, kVectorWidth>(aLog[0], aLogGm[0], numHeads, 1, numHeads, 0.0f);
-    CopyGmToUb<float, kVectorWidth>(dtBias[0], dtBiasGm[0], numHeads, 1, numHeads, 0.0f);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+
+    CopyGmToUbNoClear<float, kVectorWidth>(aLog[0], aLogGm[0], numHeads, 1, numHeads, 0.0f);
+    CopyGmToUbNoClear<float, kVectorWidth>(dtBias[0], dtBiasGm[0], numHeads, 1, numHeads, 0.0f);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
     AscendC::Exp(aLog[0], aLog[0], kVectorWidth);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Muls(aLog[0], aLog[0], -1.0f, kVectorWidth);
@@ -606,87 +631,114 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
     const int64_t taskEnd = (taskStart + rowsPerTask < totalTokens)
                                 ? taskStart + rowsPerTask
                                 : totalTokens;
-    for (int64_t tileStart = taskStart; tileStart < taskEnd; tileStart += kRowsPerTile) {
+    const int64_t numTiles =
+        (taskEnd > taskStart) ? ((taskEnd - taskStart + kRowsPerTile - 1) / kRowsPerTile) : 0;
+
+    if (numTiles > 0) {
+        const int32_t valid0 = static_cast<int32_t>(
+            (taskStart + kRowsPerTile < taskEnd) ? kRowsPerTile : (taskEnd - taskStart));
+        CopyGmToUbNoClear<bfloat16_t, kVectorWidth, kRowsPerTile>(
+            aBf16[0][0], aGm[taskStart * numHeads], numHeads, valid0, numHeads, bfloat16_t(0.0f));
+        CopyGmToUbNoClear<bfloat16_t, kVectorWidth, kRowsPerTile>(
+            bBf16[0][0], bGm[taskStart * numHeads], numHeads, valid0, numHeads, bfloat16_t(0.0f));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+    }
+
+    for (int64_t ti = 0; ti < numTiles; ++ti) {
+        const int64_t tileStart = taskStart + ti * kRowsPerTile;
         const int32_t validRows = static_cast<int32_t>(
             (tileStart + kRowsPerTile < taskEnd) ? kRowsPerTile : taskEnd - tileStart);
         const uint32_t elements = static_cast<uint32_t>(validRows * kVectorWidth);
-        // When validRows == kRowsPerTile (16) and numHeads == kVectorWidth (64),
-        // CopyGmToUb skips its padding branch and emits no V->MTE2 fence. Order
-        // tile k+1's MTE2 loads strictly after prior PIPE_V consumers of aBf16/bBf16.
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(4);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(4);
-        CopyGmToUb<bfloat16_t, kVectorWidth, kRowsPerTile>(
-            aBf16[0], aGm[tileStart * numHeads], numHeads, validRows, numHeads, bfloat16_t(0.0f));
-        CopyGmToUb<bfloat16_t, kVectorWidth, kRowsPerTile>(
-            bBf16[0], bGm[tileStart * numHeads], numHeads, validRows, numHeads, bfloat16_t(0.0f));
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(1);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
+        const int32_t cur = static_cast<int32_t>(ti & 1);
+        const int32_t nxt = cur ^ 1;
 
-        AscendC::Cast(x[0], aBf16[0], AscendC::RoundMode::CAST_NONE, elements);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(cur);
+
+        if (ti + 1 < numTiles) {
+            const int64_t nextStart = tileStart + kRowsPerTile;
+            const int32_t nextValid = static_cast<int32_t>(
+                (nextStart + kRowsPerTile < taskEnd) ? kRowsPerTile : taskEnd - nextStart);
+            if (ti >= 1) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(nxt);
+            }
+            CopyGmToUbNoClear<bfloat16_t, kVectorWidth, kRowsPerTile>(
+                aBf16[nxt][0], aGm[nextStart * numHeads], numHeads, nextValid, numHeads, bfloat16_t(0.0f));
+            CopyGmToUbNoClear<bfloat16_t, kVectorWidth, kRowsPerTile>(
+                bBf16[nxt][0], bGm[nextStart * numHeads], numHeads, nextValid, numHeads, bfloat16_t(0.0f));
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nxt);
+        }
+
+        AscendC::Cast(x[0], aBf16[cur][0], AscendC::RoundMode::CAST_NONE, elements);
+        AscendC::Cast(betaFp32[0], bBf16[cur][0], AscendC::RoundMode::CAST_NONE, elements);
+        if (ti + 2 < numTiles) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(cur);
+        }
         AscendC::PipeBarrier<PIPE_V>();
+
         AscendC::Add(x[0], x[0], dtBiasRows[0], elements);
+        AscendC::Sigmoid(betaFp32[0], betaFp32[0], sigmoidTmp[0], elements);
         AscendC::PipeBarrier<PIPE_V>();
+
         AscendC::Abs(absX[0], x[0], elements);
-        AscendC::Add(betaX[0], x[0], absX[0], elements);
+        AscendC::CompareScalar(cmpMask[0], x[0], 20.0f, AscendC::CMPMODE::GT, elements);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Muls(betaX[0], betaX[0], 0.5f, elements);
+
+        AscendC::Add(betaX[0], x[0], absX[0], elements);
         AscendC::Muls(tmp[0], absX[0], -1.0f, elements);
         AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::Muls(betaX[0], betaX[0], 0.5f, elements);
         AscendC::Exp(absX[0], tmp[0], elements);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds(betaFp32[0], absX[0], 1.0f, elements);
+
+        AscendC::Adds(onePlusY[0], absX[0], 1.0f, elements);
         AscendC::PipeBarrier<PIPE_V>();
         // Compensated log1p(y) = log(1 + y) + (y - ((1 + y) - 1)) / (1 + y).
-        // The correction preserves the low bits used by the unfused softplus
-        // before its BF16 gate rounding.
-        AscendC::Adds(tmp[0], betaFp32[0], -1.0f, elements);
+        AscendC::Adds(tmp[0], onePlusY[0], -1.0f, elements);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Sub(tmp[0], absX[0], tmp[0], elements);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Div(tmp[0], tmp[0], betaFp32[0], elements);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Ln(absX[0], betaFp32[0], elements);
+        AscendC::Div(tmp[0], tmp[0], onePlusY[0], elements);
+        AscendC::Ln(absX[0], onePlusY[0], elements);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(tmp[0], absX[0], tmp[0], elements);
-        AscendC::CompareScalar(cmpMask[0], x[0], 20.0f, AscendC::CMPMODE::GT, elements);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(betaX[0], betaX[0], tmp[0], elements);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Select(betaX[0], cmpMask[0], x[0], betaX[0],
                         AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, elements);
+        AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::Cast(x[0], bBf16[0], AscendC::RoundMode::CAST_NONE, elements);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Sigmoid(betaFp32[0], x[0], sigmoidTmp[0], elements);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(x[0], negExpARows[0], betaX[0], elements);
-        AscendC::Cast(betaRounded[0], betaFp32[0], AscendC::RoundMode::CAST_RINT, elements);
+        if (ti >= 2) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(cur);
+        }
+        AscendC::Mul(gOut[cur][0], negExpARows[0], betaX[0], elements);
+        AscendC::Cast(betaOut[cur][0], betaFp32[0], AscendC::RoundMode::CAST_RINT, elements);
         if constexpr (AscendC::IsSameType<BetaT, half>::value) {
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(betaFp32[0], betaRounded[0], AscendC::RoundMode::CAST_NONE, elements);
+            AscendC::Cast(betaFp32[0], betaOut[cur][0], AscendC::RoundMode::CAST_NONE, elements);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(betaRounded[0].template ReinterpretCast<half>(), betaFp32[0],
+            AscendC::Cast(betaOut[cur][0].template ReinterpretCast<half>(), betaFp32[0],
                           AscendC::RoundMode::CAST_RINT, elements);
         }
         if (roundGToBf16) {
-            // Match paths that materialize g in the BF16 dtype of a before
-            // MegaChunkGdn converts it back to FP32.
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(aBf16[0], x[0], AscendC::RoundMode::CAST_RINT, elements);
+            auto gRoundScratch = tmp.template ReinterpretCast<bfloat16_t>();
+            AscendC::Cast(gRoundScratch[0], gOut[cur][0], AscendC::RoundMode::CAST_RINT, elements);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(x[0], aBf16[0], AscendC::RoundMode::CAST_NONE, elements);
+            AscendC::Cast(gOut[cur][0], gRoundScratch[0], AscendC::RoundMode::CAST_NONE, elements);
         }
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2);
-        AscendC::PipeBarrier<PIPE_MTE3>();
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(cur);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(cur);
         CopyUbToGm<float, kVectorWidth, kRowsPerTile>(
-            gGm[tileStart * numHeads], x[0], numHeads, validRows, numHeads);
-        AscendC::PipeBarrier<PIPE_MTE3>();
+            gGm[tileStart * numHeads], gOut[cur][0], numHeads, validRows, numHeads);
         CopyUbToGm<BetaT, kVectorWidth, kRowsPerTile>(
             betaGm[tileStart * numHeads],
-            betaRounded[0].template ReinterpretCast<BetaT>(), numHeads,
+            betaOut[cur][0].template ReinterpretCast<BetaT>(), numHeads,
             validRows, numHeads);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(3);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3);
+        if (ti + 2 < numTiles) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(cur);
+        }
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     pipe.Destroy();
