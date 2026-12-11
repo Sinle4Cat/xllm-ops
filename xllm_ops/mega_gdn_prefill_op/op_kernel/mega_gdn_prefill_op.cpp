@@ -498,7 +498,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 : nullptr;
 
         if (TILING_KEY_IS(101)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, half, true>(
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, half, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
                 win_norm_output_ptr, g_sum_ptr,
@@ -517,7 +517,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 carry_in_fp32, carry_out_fp32,
                 tiling_data.ssm_slot_stride, tiling_data.global_null);
         } else if (TILING_KEY_IS(102)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, bfloat16_t, true>(
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, bfloat16_t, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
                 win_norm_output_ptr, g_sum_ptr,
@@ -536,7 +536,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 carry_in_fp32, carry_out_fp32,
                 tiling_data.ssm_slot_stride, tiling_data.global_null);
         } else if (TILING_KEY_IS(100)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, float, true>(
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, float, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
                 win_norm_output_ptr, g_sum_ptr,

@@ -875,14 +875,10 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     const uint32_t kkt_solve_group_size =
         static_cast<uint32_t>(H) / num_key_heads;
 #if defined(PTO_NPU_ARCH_A2A3)
-    const uint32_t kkt_solve_group_count =
-        num_matrices / kkt_solve_group_size;
-    const uint32_t kkt_solve_producer_waves =
-        (kkt_solve_group_count + get_block_num() - 1) / get_block_num();
-    // A2/A3 use the four-slot FFTS ready/free protocol. Its eighth producer
-    // wave can expose stale KKT tiles, so long sequences use the stage barrier.
-    const bool kkt_solve_wave_count_supported =
-        kkt_solve_producer_waves <= 7;
+    // Group KK cache now lives in u_ptr (disjoint from A_inv_ptr written by
+    // solve_tril), eliminating the wave>=8 aliasing hazard on A2/A3 so the
+    // 4-slot FFTS KKT-Solve pipeline is safe for all sequence lengths.
+    constexpr bool kkt_solve_wave_count_supported = true;
 #else
     // A5 has a separate intra-block/software-sync contract and must never enter
     // the A2/A3 four-slot FFTS protocol.
@@ -902,7 +898,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     if (reuse_group_kk) {
         mk_kkt::BuildGroupKkCache<D, C>(
             reinterpret_cast<__gm__ ComputeT *>(k_ptr),
-            reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
+            reinterpret_cast<__gm__ ComputeT *>(u_ptr),
             reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
             batch_size, num_matrices, static_cast<uint32_t>(H),
             num_key_heads);
@@ -920,7 +916,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
         reinterpret_cast<__gm__ ComputeT *>(k_ptr), reinterpret_cast<__gm__ ComputeT *>(beta_t_ptr),
         reinterpret_cast<__gm__ float *>(g_t_ptr), reinterpret_cast<__gm__ float *>(msk_lower_ptr),
         reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr), reinterpret_cast<__gm__ ComputeT *>(A_ptr),
-        reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
+        reinterpret_cast<__gm__ ComputeT *>(u_ptr),
         reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), batch_size, seq_len, total_tokens,
         static_cast<uint32_t>(H), num_key_heads, num_matrices, ffts_addr,
         reuse_group_kk ? 1u : 0u,
