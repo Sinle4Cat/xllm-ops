@@ -147,5 +147,37 @@ __tf__ PTO_INTERNAL void RowSubColFp32(TileDst &dst,
     (void)col_row;
 #endif
 }
+
+// Returns true when W/U/V_new can use the [num_chunks, H, C, D] chunk-packed
+// layout (32 KiB head stride, avoiding 256 KiB / 2 MiB power-of-2 L2 bank
+// conflicts on A2/A3 while keeping every chunk contiguous with stride D).
+// Supports both single-sequence and aligned multi-batch inputs; unaligned
+// varlen falls back to [H, total_tokens, D] head-major contiguous storage.
+template <int32_t ChunkSize>
+AICORE inline bool CanUseChunkPackedWuv(
+    __gm__ int32_t *cu_seqlens, int64_t batch_size, int64_t total_tokens)
+{
+    if (total_tokens <= 0 || (total_tokens % ChunkSize) != 0) {
+        return false;
+    }
+    if (cu_seqlens == nullptr) {
+        return true;
+    }
+    if (batch_size <= 0) {
+        return false;
+    }
+    if (cu_seqlens[0] != 0 ||
+        static_cast<int64_t>(cu_seqlens[batch_size]) != total_tokens) {
+        return false;
+    }
+    for (int64_t si = 0; si < batch_size; ++si) {
+        const int64_t len = static_cast<int64_t>(cu_seqlens[si + 1]) -
+                            static_cast<int64_t>(cu_seqlens[si]);
+        if (len < 0 || (len % ChunkSize) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
 #endif
 }  // namespace gdn_sync

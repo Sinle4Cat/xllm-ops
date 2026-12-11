@@ -986,6 +986,10 @@ AICORE void chunk_h_kernel(
   const int64_t paired_core_count = total_work - block_num;
   const int64_t dense_chunk_count = total_tokens / C;
   constexpr bool use_paired_head_pipeline = false;
+#if defined(MEGA_CHUNK_GDN_A5_PACKED_WUV) && !defined(GDN_A5_KERNEL)
+  const bool use_chunk_packed_wuv =
+      gdn_sync::CanUseChunkPackedWuv<C>(cu_seqlens, batch_size, total_tokens);
+#endif
 
 #if defined(__DAV_C220_CUBE__)
   if (use_paired_head_pipeline && cid < paired_core_count) {
@@ -1177,11 +1181,24 @@ AICORE void chunk_h_kernel(
         precompute_qs != 0 && C == D && H >= 8 &&
         cu_seqlens != nullptr;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
-    // Variant16 keeps the private V_new tensor in [H,T,D].
+    // Variant16 keeps the private V_new tensor in [H,T,D]; on A2/A3 aligned
+    // batches use chunk-packed [num_chunks,H,C,D] (32 KiB head stride) to avoid
+    // power-of-2 L2 bank conflicts while keeping contiguous stride-D DMA.
     constexpr int32_t v_stride = D;
+#if !defined(GDN_A5_KERNEL)
+    const int64_t v_head_base =
+        use_chunk_packed_wuv
+            ? (chunk_offset * H + head) * static_cast<int64_t>(C) * D
+            : (head * total_tokens + bos) * static_cast<int64_t>(D);
+    const int64_t v_chunk_stride =
+        use_chunk_packed_wuv
+            ? (static_cast<int64_t>(H) * C * D)
+            : (static_cast<int64_t>(C) * D);
+#else
     const int64_t v_head_base =
         (head * total_tokens + bos) * static_cast<int64_t>(D);
     constexpr int64_t v_chunk_stride = static_cast<int64_t>(C) * D;
+#endif
 #else
     const bool use_packed_v =
         emit_precomputed_qs && batch_size == 1 && (slen % C) == 0;
@@ -1249,8 +1266,16 @@ AICORE void chunk_h_kernel(
 
       int64_t w_offset;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+      w_offset = use_chunk_packed_wuv
+                     ? (((chunk_offset + ci) * H + head) *
+                        static_cast<int64_t>(C) * D)
+                     : ((head * total_tokens + chunk_start) *
+                        static_cast<int64_t>(D));
+#else
       w_offset = (head * total_tokens + chunk_start) *
                  static_cast<int64_t>(D);
+#endif
 #else
       w_offset = ((chunk_start) * H + head) * D;
 #endif
@@ -1568,9 +1593,20 @@ AICORE void chunk_h_kernel(
         cu_seqlens != nullptr;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
     constexpr int32_t v_stride = D;
+#if !defined(GDN_A5_KERNEL)
+    const int64_t v_head_base =
+        use_chunk_packed_wuv
+            ? (chunk_offset * H + head) * static_cast<int64_t>(C) * D
+            : (head * total_tokens + bos) * static_cast<int64_t>(D);
+    const int64_t v_chunk_stride =
+        use_chunk_packed_wuv
+            ? (static_cast<int64_t>(H) * C * D)
+            : (static_cast<int64_t>(C) * D);
+#else
     const int64_t v_head_base =
         (head * total_tokens + bos) * static_cast<int64_t>(D);
     constexpr int64_t v_chunk_stride = static_cast<int64_t>(C) * D;
+#endif
 #else
     const bool use_packed_v =
         emit_precomputed_qs && batch_size == 1 && (slen % C) == 0;
@@ -1826,9 +1862,20 @@ AICORE void chunk_h_kernel(
 
       int64_t u_offset;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+      u_offset =
+          use_chunk_packed_wuv
+              ? ((((chunk_offset + ci) * H + head) * static_cast<int64_t>(C) +
+                  static_cast<int64_t>(vid) * HalfC) *
+                 D)
+              : ((head * total_tokens + chunk_start +
+                  static_cast<int64_t>(vid) * HalfC) *
+                 D);
+#else
       u_offset =
           (head * total_tokens + chunk_start +
            static_cast<int64_t>(vid) * HalfC) * D;
+#endif
 #else
       u_offset = (chunk_start * H + head) * D +
                  vid * HalfC * BSND_QKV_STRIDE;

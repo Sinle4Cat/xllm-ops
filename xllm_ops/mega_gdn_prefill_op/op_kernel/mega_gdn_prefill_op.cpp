@@ -179,11 +179,13 @@ struct MegaGdnPrefillOpKernelTilingData {
 #define MEGA_CHUNK_GDN_PRECOMPUTED_SOLVE_AUX
 #define MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_KK
 #define MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_QK
+#define MEGA_CHUNK_GDN_A5_PACKED_WUV
 #endif
 // The included helpers keep the public BF16 boundary and cast into FP16 on
 // A2/A3.
 #include "../../mega_chunk_gdn/op_kernel/mega_chunk_gdn.cpp"
 #if defined(GDN_PREFILL_ARCH_A2A3)
+#undef MEGA_CHUNK_GDN_A5_PACKED_WUV
 #undef MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_QK
 #undef MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_KK
 #undef MEGA_CHUNK_GDN_PRECOMPUTED_SOLVE_AUX

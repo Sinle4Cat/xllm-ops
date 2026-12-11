@@ -1269,6 +1269,11 @@ AICORE void GDN_WY_FAST_KERNEL(
 #if defined(__DAV_C220_CUBE__)
   // Cube consumes the two Vec-generated workspaces and turns them into the
   // branch outputs U and W.
+#if defined(MEGA_CHUNK_GDN_A5_PACKED_WUV) && !defined(GDN_A5_KERNEL)
+  const bool use_chunk_packed_wuv =
+      gdn_sync::CanUseChunkPackedWuv<ChunkSize>(
+          cu_seqlens, batch_size, total_tokens);
+#endif
   if (cu_seqlens == nullptr) {
     int64_t gi = 0;
     for (int64_t seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
@@ -1347,8 +1352,29 @@ AICORE void GDN_WY_FAST_KERNEL(
 
             {
               GmShape2D u_shape(valid_rows, HiddenSize);
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+              GmStride2D u_stride(HiddenSize);
+#if !defined(GDN_A5_KERNEL)
+              const int64_t wu_off =
+                  use_chunk_packed_wuv
+                      ? ((chunk_token_start / ChunkSize) *
+                             static_cast<int64_t>(H) +
+                         head_idx) *
+                            static_cast<int64_t>(ChunkSize) * HiddenSize
+                      : (static_cast<int64_t>(head_idx) * total_tokens +
+                         chunk_token_start) *
+                            static_cast<int64_t>(HiddenSize);
+#else
+              const int64_t wu_off =
+                  (static_cast<int64_t>(head_idx) * total_tokens +
+                   chunk_token_start) *
+                  static_cast<int64_t>(HiddenSize);
+#endif
+              GmTensor2D<ComputeT> u_global(U_handle + wu_off, u_shape, u_stride);
+#else
               GmStride2D u_stride(BSND_V_STRIDE);
               GmTensor2D<ComputeT> u_global(U_handle + v_off, u_shape, u_stride);
+#endif
               DynAccTile<float, ChunkSize, HiddenSize> u_store(valid_rows,
                                                                HiddenSize);
               TASSIGN(u_store, 0);
@@ -1388,8 +1414,29 @@ AICORE void GDN_WY_FAST_KERNEL(
 
             {
               GmShape2D w_shape(valid_rows, HiddenSize);
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+              GmStride2D w_stride(HiddenSize);
+#if !defined(GDN_A5_KERNEL)
+              const int64_t wu_off =
+                  use_chunk_packed_wuv
+                      ? ((chunk_token_start / ChunkSize) *
+                             static_cast<int64_t>(H) +
+                         head_idx) *
+                            static_cast<int64_t>(ChunkSize) * HiddenSize
+                      : (static_cast<int64_t>(head_idx) * total_tokens +
+                         chunk_token_start) *
+                            static_cast<int64_t>(HiddenSize);
+#else
+              const int64_t wu_off =
+                  (static_cast<int64_t>(head_idx) * total_tokens +
+                   chunk_token_start) *
+                  static_cast<int64_t>(HiddenSize);
+#endif
+              GmTensor2D<ComputeT> w_global(W_handle + wu_off, w_shape, w_stride);
+#else
               GmStride2D w_stride(BSND_V_STRIDE);
               GmTensor2D<ComputeT> w_global(W_handle + v_off, w_shape, w_stride);
+#endif
               DynAccTile<float, ChunkSize, HiddenSize> w_store(valid_rows,
                                                                HiddenSize);
               TASSIGN(w_store, 65536);
@@ -1488,9 +1535,31 @@ AICORE void GDN_WY_FAST_KERNEL(
 
             {
               GmShape2D u_shape(valid_rows, HiddenSize);
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+              GmStride2D u_stride(HiddenSize);
+#if !defined(GDN_A5_KERNEL)
+              const int64_t wu_off =
+                  use_chunk_packed_wuv
+                      ? ((chunk_token_start / ChunkSize) *
+                             static_cast<int64_t>(H) +
+                         head_idx) *
+                            static_cast<int64_t>(ChunkSize) * HiddenSize
+                      : (static_cast<int64_t>(head_idx) * total_tokens +
+                         chunk_token_start) *
+                            static_cast<int64_t>(HiddenSize);
+#else
+              const int64_t wu_off =
+                  (static_cast<int64_t>(head_idx) * total_tokens +
+                   chunk_token_start) *
+                  static_cast<int64_t>(HiddenSize);
+#endif
+              GmTensor2D<ComputeT> u_global(U_handle + wu_off, u_shape,
+                                        u_stride);
+#else
               GmStride2D u_stride(BSND_V_STRIDE);
               GmTensor2D<ComputeT> u_global(U_handle + v_off, u_shape,
                                         u_stride);
+#endif
               DynAccTile<float, ChunkSize, HiddenSize> u_store(valid_rows,
                                                                HiddenSize);
               TASSIGN(u_store, 0);
@@ -1527,9 +1596,31 @@ AICORE void GDN_WY_FAST_KERNEL(
 
             {
               GmShape2D w_shape(valid_rows, HiddenSize);
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+              GmStride2D w_stride(HiddenSize);
+#if !defined(GDN_A5_KERNEL)
+              const int64_t wu_off =
+                  use_chunk_packed_wuv
+                      ? ((chunk_token_start / ChunkSize) *
+                             static_cast<int64_t>(H) +
+                         head_idx) *
+                            static_cast<int64_t>(ChunkSize) * HiddenSize
+                      : (static_cast<int64_t>(head_idx) * total_tokens +
+                         chunk_token_start) *
+                            static_cast<int64_t>(HiddenSize);
+#else
+              const int64_t wu_off =
+                  (static_cast<int64_t>(head_idx) * total_tokens +
+                   chunk_token_start) *
+                  static_cast<int64_t>(HiddenSize);
+#endif
+              GmTensor2D<ComputeT> w_global(W_handle + wu_off, w_shape,
+                                        w_stride);
+#else
               GmStride2D w_stride(BSND_V_STRIDE);
               GmTensor2D<ComputeT> w_global(W_handle + v_off, w_shape,
                                         w_stride);
+#endif
               DynAccTile<float, ChunkSize, HiddenSize> w_store(valid_rows,
                                                                HiddenSize);
               TASSIGN(w_store, 65536);

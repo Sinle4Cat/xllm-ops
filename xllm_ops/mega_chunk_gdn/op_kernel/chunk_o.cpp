@@ -2116,6 +2116,11 @@ AICORE void GDN_CHUNK_O_KERNEL(
 // the Vec engine to apply gating and produce the final output.
 // =====================================================================
 #if defined(__DAV_C220_CUBE__)
+#if defined(MEGA_CHUNK_GDN_A5_PACKED_WUV) && !defined(GDN_A5_KERNEL)
+  const bool use_chunk_packed_wuv =
+      gdn_sync::CanUseChunkPackedWuv<ChunkSize>(
+          cu_seqlens, batch_size, total_tokens);
+#endif
   if (cu_seqlens == nullptr) {
     // ── Fixed-length sequence path ──────────────────────────────────────
     int64_t chunks_per_seq = (seq_len + ChunkSize - 1) / ChunkSize;
@@ -2159,9 +2164,20 @@ AICORE void GDN_CHUNK_O_KERNEL(
            static_cast<int64_t>(head_g)) *
           static_cast<int64_t>(HiddenSize);
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+      int64_t v_off =
+          use_chunk_packed_wuv
+              ? (((seq_idx * chunks_per_seq + ci) * static_cast<int64_t>(H) +
+                  head_idx) *
+                 static_cast<int64_t>(ChunkSize) * HiddenSize)
+              : ((static_cast<int64_t>(head_idx) * total_tokens +
+                  chunk_token_start) *
+                 static_cast<int64_t>(HiddenSize));
+#else
       int64_t v_off =
           (static_cast<int64_t>(head_idx) * total_tokens +
            chunk_token_start) * static_cast<int64_t>(HiddenSize);
+#endif
 #else
       int64_t v_off =
           (chunk_token_start * static_cast<int64_t>(H) +
@@ -2602,9 +2618,19 @@ AICORE void GDN_CHUNK_O_KERNEL(
         const int32_t head_idx = head_group * GROUP + group_lane;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
         constexpr int32_t v_row_stride = HiddenSize;
+#if !defined(GDN_A5_KERNEL)
+        const int64_t v_offset =
+            use_chunk_packed_wuv
+                ? ((global_chunk_idx * static_cast<int64_t>(H) + head_idx) *
+                   static_cast<int64_t>(ChunkSize) * HiddenSize)
+                : ((static_cast<int64_t>(head_idx) * total_tokens +
+                    chunk_token_start) *
+                   static_cast<int64_t>(HiddenSize));
+#else
         const int64_t v_offset =
             (static_cast<int64_t>(head_idx) * total_tokens +
              chunk_token_start) * static_cast<int64_t>(HiddenSize);
+#endif
 #else
         const bool use_packed_v =
             batch_size == 1 && (slen % ChunkSize) == 0;
@@ -2922,9 +2948,19 @@ AICORE void GDN_CHUNK_O_KERNEL(
                  static_cast<int64_t>(head_g)) *
                 static_cast<int64_t>(HiddenSize);
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+            int64_t v_off =
+                use_chunk_packed_wuv
+                    ? ((chunk_global_idx * static_cast<int64_t>(H) + head_idx) *
+                       static_cast<int64_t>(ChunkSize) * HiddenSize)
+                    : ((static_cast<int64_t>(head_idx) * total_tokens +
+                        chunk_token_start) *
+                       static_cast<int64_t>(HiddenSize));
+#else
             int64_t v_off =
                 (static_cast<int64_t>(head_idx) * total_tokens +
                  chunk_token_start) * static_cast<int64_t>(HiddenSize);
+#endif
 #else
             int64_t v_off =
                 (chunk_token_start * static_cast<int64_t>(H) +
