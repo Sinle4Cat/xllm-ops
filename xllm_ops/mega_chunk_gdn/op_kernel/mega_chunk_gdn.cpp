@@ -670,12 +670,15 @@ using pto::Stride;
 
 #if defined(__DAV_C220_CUBE__)
 #define GDN_WY_FAST_CALL wy_fast_kernel_aic
+#define GDN_CHUNK_H_CALL chunk_h_kernel_aic
 #define GDN_CHUNK_O_CALL chunk_o_kernel_aic
 #elif defined(__DAV_C220_VEC__)
 #define GDN_WY_FAST_CALL wy_fast_kernel_aiv
+#define GDN_CHUNK_H_CALL chunk_h_kernel_aiv
 #define GDN_CHUNK_O_CALL chunk_o_kernel_aiv
 #else
 #define GDN_WY_FAST_CALL wy_fast_kernel
+#define GDN_CHUNK_H_CALL chunk_h_kernel
 #define GDN_CHUNK_O_CALL chunk_o_kernel
 #endif
 
@@ -1172,7 +1175,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
 #endif
     GDN_STAGE_SYNC();
 
-    mk_h::chunk_h_kernel<D, C, StoreFinalStateCache,
+    mk_h::GDN_CHUNK_H_CALL<D, C, StoreFinalStateCache,
                          LoadInitialStateCache, StateCacheT>(
         reinterpret_cast<__gm__ ComputeT *>(q_ptr),
         reinterpret_cast<__gm__ ComputeT *>(k_ptr),
@@ -1269,6 +1272,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
 }
 
 #undef GDN_WY_FAST_CALL
+#undef GDN_CHUNK_H_CALL
 #undef GDN_CHUNK_O_CALL
 
 #if defined(GDN_A5_KERNEL)

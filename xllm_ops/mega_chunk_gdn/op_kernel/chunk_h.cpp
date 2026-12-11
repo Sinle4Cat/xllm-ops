@@ -289,89 +289,117 @@ gemm_v0(std::conditional_t<transpose_A, TileMatL1<T1, K, M, validK, validM>,
   wait_flag(PIPE_M, PIPE_FIX, war_event_id);
 }
 
+template <typename A, typename B>
+struct IsSameCacheT {
+  static constexpr bool value = false;
+};
+template <typename A>
+struct IsSameCacheT<A, A> {
+  static constexpr bool value = true;
+};
+
+struct ChunkHWorkItem {
+  int64_t seq_idx;
+  int64_t head;
+  int64_t head_g;
+  int64_t bos;
+  int64_t slen;
+  int64_t chunk_offset;
+  int64_t num_chunks;
+};
+
+template <int32_t C>
+AICORE PTO_INLINE ChunkHWorkItem ResolveChunkHWorkItem(
+    int64_t pid, int32_t H, int32_t GROUP, __gm__ int32_t *cu_seqlens,
+    int64_t seq_len)
+{
+  ChunkHWorkItem item{};
+  item.head = pid % H;
+  item.head_g = item.head / GROUP;
+  item.seq_idx = pid / H;
+  if (cu_seqlens != nullptr) {
+    item.bos = static_cast<int64_t>(cu_seqlens[item.seq_idx]);
+    const int64_t eos = static_cast<int64_t>(cu_seqlens[item.seq_idx + 1]);
+    item.slen = eos - item.bos;
+    int64_t off = 0;
+    for (int64_t si = 0; si < item.seq_idx; ++si) {
+      const int64_t sb = static_cast<int64_t>(cu_seqlens[si]);
+      const int64_t se = static_cast<int64_t>(cu_seqlens[si + 1]);
+      if (se > sb) {
+        off += (se - sb + C - 1) / C;
+      }
+    }
+    item.chunk_offset = off;
+  } else {
+    item.bos = item.seq_idx * seq_len;
+    item.slen = seq_len;
+    item.chunk_offset =
+        item.seq_idx * (seq_len > 0 ? ((seq_len + C - 1) / C) : 0);
+  }
+  item.num_chunks = item.slen > 0 ? ((item.slen + C - 1) / C) : 0;
+  return item;
+}
+
 #if defined(__DAV_C220_CUBE__)
 template <int32_t D, int32_t C, int32_t FlagBase,
           bool WaitStateReady = true, bool PublishReady = true>
 AICORE PTO_INLINE void paired_cube_ws(
-    __gm__ ComputeT *W_handle, __gm__ ComputeT *workspace_handle,
-    int64_t head, int64_t chunk_start, int32_t valid, int32_t H,
-    int64_t ws_ws_base, int64_t ws_s_base,
+    __gm__ ComputeT *W_handle, __gm__ ComputeT *S_handle,
+    __gm__ ComputeT *workspace_handle,
+    int64_t head, int64_t chunk_start, int64_t chunk_offset, int32_t ci,
+    int32_t valid, int32_t H, int64_t total_tokens,
+    bool use_chunk_packed_wuv, int64_t ws_ws_base,
     TileMatL1<ComputeT, D, D, D, D> &s_l1,
     TileMatL1<ComputeT, C, D, C, D> &w_l1,
     TileAcc<float, C, D, C, D> &ws_l0)
 {
+  constexpr int32_t DD = D * D;
   if constexpr (WaitStateReady) {
     wait_flag_dev(FlagBase + 3);
   }
 
-  const int64_t w_offset = (chunk_start * H + head) * D;
+  int64_t w_offset;
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+  w_offset = use_chunk_packed_wuv
+                 ? (((chunk_offset + ci) * H + head) *
+                    static_cast<int64_t>(C) * D)
+                 : ((head * total_tokens + chunk_start) *
+                    static_cast<int64_t>(D));
+#else
+  (void)use_chunk_packed_wuv;
+  w_offset = (head * total_tokens + chunk_start) * static_cast<int64_t>(D);
+#endif
+#else
+  (void)total_tokens;
+  (void)use_chunk_packed_wuv;
+  w_offset = (chunk_start * H + head) * D;
+#endif
   {
     GmShape2D w_shape(valid, D);
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+    GmStride2D w_stride(D);
+#else
     GmStride2D w_stride(H * D);
+#endif
     GmTensor2D<ComputeT> w_global(W_handle + w_offset, w_shape, w_stride);
     TLOAD(w_l1, w_global);
     if (valid != C) {
       TFILLPAD(w_l1, w_l1);
     }
   }
-  set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-  wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
   {
+    const int64_t s_state_offset = ((chunk_offset + ci) * H + head) * DD;
     GmShape2D s_shape(D, D);
     GmStride2D s_stride(D);
-    GmTensor2D<ComputeT> s_global(workspace_handle + ws_s_base, s_shape,
-                                 s_stride);
+    GmTensor2D<ComputeT> s_global(S_handle + s_state_offset, s_shape, s_stride);
     TLOAD(s_l1, s_global);
   }
-#ifdef MEGA_STOP_AFTER_H
-  if constexpr (GDN_PAIR_DEBUG_STAGE == 8) {
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
-    ffts_cross_core_sync(PIPE_FIX,
-                         1 | (2 << 4) | (FlagBase << 8));
-    return;
-  }
-#endif
-
-#ifdef MEGA_STOP_AFTER_H
-  if constexpr (GDN_PAIR_DEBUG_STAGE == 14 ||
-                GDN_PAIR_DEBUG_STAGE == 15) {
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 14) {
-      ffts_cross_core_sync(PIPE_MTE2,
-                           1 | (2 << 4) | (FlagBase << 8));
-      return;
-    }
-    TileMatL0A<ComputeT, C, D, C, D> w_l0a;
-    TileMatL0B<ComputeT, D, D, D, D> s_l0b;
-    TASSIGN(w_l0a, 0);
-    TASSIGN(s_l0b, 0);
-    set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
-    TEXTRACT(w_l0a, w_l1, 0, 0);
-    TEXTRACT(s_l0b, s_l1, 0, 0);
-    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID3);
-    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID3);
-    TMATMUL(ws_l0, w_l0a, s_l0b);
-    ffts_cross_core_sync(PIPE_M, 1 | (2 << 4) | (FlagBase << 8));
-    return;
-  }
-#endif
 
   set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
   wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
   gemm_v0<ComputeT, float, C, D, D, C, D, D, D, false, false>(
       w_l1, s_l1, ws_l0, true);
-#ifdef MEGA_STOP_AFTER_H
-  if constexpr (GDN_PAIR_DEBUG_STAGE == 9) {
-    ffts_cross_core_sync(PIPE_M,
-                         1 | (2 << 4) | (FlagBase << 8));
-    return;
-  }
-#endif
 
   {
     GmShape2D ws_shape(C, D);
@@ -483,43 +511,102 @@ AICORE PTO_INLINE void paired_cube_kv(
 
 #if defined(__DAV_C220_VEC__)
 template <int32_t D, int32_t C, int32_t FlagBase,
-          bool PublishReady = true>
-AICORE PTO_INLINE void paired_vec_init_zero(
-    __gm__ ComputeT *S_handle, __gm__ ComputeT *workspace_handle,
-    int64_t head, int64_t chunk_offset, int32_t H, int32_t vid,
-    int64_t ws_s_base,
+          bool LoadInitialStateCache, typename StateCacheT = float>
+AICORE PTO_INLINE void paired_vec_init(
+    __gm__ ComputeT *S_handle, __gm__ ComputeT *H0_handle,
+    __gm__ StateCacheT *initial_state_cache,
+    __gm__ int32_t *initial_state_indices,
+    __gm__ float *carry_in_fp32,
+    int64_t has_initial_state, int64_t seq_idx, int64_t head,
+    int64_t chunk_offset, int32_t H, int32_t vid,
+    int64_t state_cache_slots, int64_t ssm_slot_stride, uint32_t global_null,
+    int32_t state_half_addr,
     TileUbDataND<float, C / 2, D, C / 2, D> &state_ub,
     TileUbDataND<ComputeT, C / 2, D, C / 2, D> &state_half)
 {
   constexpr int32_t HalfC = C / 2;
   constexpr int32_t DD = D * D;
-  TEXPANDS(state_ub, 0.0f);
-  TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+  if (carry_in_fp32 != nullptr) {
+    const int64_t carry_offset = head * DD + vid * HalfC * D;
+    GmShape2D carry_shape(HalfC, D);
+    GmStride2D carry_stride(D);
+    GmTensor2D<float> carry_global(carry_in_fp32 + carry_offset,
+                                   carry_shape, carry_stride);
+    TLOAD(state_ub, carry_global);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+  } else if (has_initial_state != 0) {
+    if constexpr (LoadInitialStateCache) {
+      const int32_t min_valid = (global_null != 0) ? 1 : 0;
+      const int64_t eff_ssm_stride =
+          (ssm_slot_stride > 0) ? ssm_slot_stride : (static_cast<int64_t>(H) * DD);
+      const int32_t state_index = initial_state_indices[seq_idx];
+      if (state_index >= min_valid && state_index < state_cache_slots) {
+        const int64_t cache_offset =
+            static_cast<int64_t>(state_index) * eff_ssm_stride + head * DD +
+            vid * HalfC * D;
+        GmShape2D cache_shape(HalfC, D);
+        GmStride2D cache_stride(D);
+        GmTensor2D<StateCacheT> cache_global(
+            initial_state_cache + cache_offset, cache_shape, cache_stride);
+        if constexpr (IsSameCacheT<StateCacheT, float>::value) {
+          TLOAD(state_ub, cache_global);
+          set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+          wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+          TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+          TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+        } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
+          TLOAD(state_half, cache_global);
+          set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+          wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+          TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+        } else {
+          TileUbDataND<StateCacheT, HalfC, D, HalfC, D> state_cast;
+          TASSIGN(state_cast, state_half_addr);
+          TLOAD(state_cast, cache_global);
+          set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+          wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+          TCVT(state_ub, state_cast, pto::RoundMode::CAST_NONE);
+          pipe_barrier(PIPE_V);
+          TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+          pipe_barrier(PIPE_V);
+          TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+        }
+      } else {
+        TEXPANDS(state_ub, 0.0f);
+        TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+      }
+    } else {
+      const int64_t h0_offset = (seq_idx * H + head) * DD + vid * HalfC * D;
+      GmShape2D h0_shape(HalfC, D);
+      GmStride2D h0_stride(D);
+      GmTensor2D<ComputeT> h0_global(H0_handle + h0_offset, h0_shape, h0_stride);
+      TLOAD(state_half, h0_global);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+    }
+  } else {
+    TEXPANDS(state_ub, 0.0f);
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+  }
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-  {
-    GmShape2D s_shape(HalfC, D);
-    GmStride2D s_stride(D);
-    GmTensor2D<ComputeT> s_global(
-        workspace_handle + ws_s_base + vid * HalfC * D, s_shape, s_stride);
-    TSTORE(s_global, state_half);
-  }
   {
     const int64_t s_out_offset = (chunk_offset * H + head) * DD;
     GmShape2D s_out_shape(HalfC, D);
     GmStride2D s_out_stride(D);
     GmTensor2D<ComputeT> s_out_global(
-        S_handle + s_out_offset + vid * HalfC * D, s_out_shape,
-        s_out_stride);
+        S_handle + s_out_offset + vid * HalfC * D, s_out_shape, s_out_stride);
     TSTORE(s_out_global, state_half);
   }
-  if constexpr (PublishReady) {
-    ffts_cross_core_sync(
-        PIPE_MTE3, 1 | (2 << 4) | ((FlagBase + 3) << 8));
-  } else {
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-  }
+  ffts_cross_core_sync(
+      PIPE_MTE3, 1 | (2 << 4) | ((FlagBase + 3) << 8));
+  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+  set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+  wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 }
 
 template <int32_t D, int32_t C, int32_t FlagBase, int32_t GUbAddr,
@@ -528,8 +615,9 @@ AICORE PTO_INLINE void paired_vec_front(
     __gm__ ComputeT *K_handle, __gm__ ComputeT *U_handle,
     __gm__ float *G_handle, __gm__ ComputeT *V_handle,
     __gm__ ComputeT *workspace_handle, int64_t head, int64_t head_g,
-    int64_t chunk_start, int64_t valid, int32_t ci, int32_t H,
-    int32_t Hg, int64_t total_tokens, int32_t vid, int32_t v_stride,
+    int64_t chunk_start, int64_t chunk_offset, int64_t valid, int32_t ci,
+    int32_t H, int32_t Hg, int64_t total_tokens, int32_t vid,
+    bool use_chunk_packed_wuv, int32_t v_stride,
     int64_t v_head_base, int64_t v_chunk_stride, int64_t ws_ws_base,
     int64_t ws_k_base,
     TileUbDataND<float, C / 2, D, C / 2, D> &state_ub,
@@ -553,25 +641,13 @@ AICORE PTO_INLINE void paired_vec_front(
   if (valid_rows < 0) valid_rows = 0;
   if (valid_rows > HalfC) valid_rows = HalfC;
 
-  const int64_t u_offset =
-      (chunk_start * H + head) * D + vid * HalfC * qkv_stride;
-  if (valid_rows > 0) {
-    GmShape2D u_shape(valid_rows, D);
-    GmStride2D u_stride(qkv_stride);
-    GmTensor2D<ComputeT> u_global(U_handle + u_offset, u_shape, u_stride);
-    TLOAD(u_ub_half, u_global);
-  } else {
-    TEXPANDS(u_ub, 0.0f);
-    TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
-  }
-
+  // Load K and G first so K-scaling math can start immediately while U loads.
   const int64_t k_offset =
       (chunk_start * Hg + head_g) * D + vid * HalfC * k_stride;
   if (valid_rows > 0) {
     GmShape2D k_shape(valid_rows, D);
     GmStride2D k_gm_stride(k_stride);
-    GmTensor2D<ComputeT> k_global(K_handle + k_offset, k_shape,
-                                 k_gm_stride);
+    GmTensor2D<ComputeT> k_global(K_handle + k_offset, k_shape, k_gm_stride);
     TLOAD(k_ub_half, k_global);
   } else {
     TEXPANDS(k_ub, 0.0f);
@@ -585,16 +661,53 @@ AICORE PTO_INLINE void paired_vec_front(
                                g_shape, g_stride);
     TLOAD(g_ub, g_global);
   }
-
+  int64_t u_offset;
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+#if !defined(GDN_A5_KERNEL)
+  u_offset =
+      use_chunk_packed_wuv
+          ? ((((chunk_offset + ci) * H + head) * static_cast<int64_t>(C) +
+              static_cast<int64_t>(vid) * HalfC) *
+             D)
+          : ((head * total_tokens + chunk_start +
+              static_cast<int64_t>(vid) * HalfC) *
+             D);
+#else
+  (void)chunk_offset;
+  (void)use_chunk_packed_wuv;
+  u_offset =
+      (head * total_tokens + chunk_start + static_cast<int64_t>(vid) * HalfC) *
+      D;
+#endif
+#else
+  (void)chunk_offset;
+  (void)use_chunk_packed_wuv;
+  u_offset = (chunk_start * H + head) * D + vid * HalfC * qkv_stride;
+#endif
+  if (valid_rows > 0) {
+    GmShape2D u_shape(valid_rows, D);
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+    GmStride2D u_stride(D);
+#else
+    GmStride2D u_stride(qkv_stride);
+#endif
+    GmTensor2D<ComputeT> u_global(U_handle + u_offset, u_shape, u_stride);
+    TLOAD(u_ub_half, u_global);
+  } else {
+    TEXPANDS(u_ub, 0.0f);
+    TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
+  }
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+  wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+
+  // Read g_last directly after G MTE2 load (zero stall on TCVT(k_ub)).
+  const float g_last = g_ub.GetValue(static_cast<int32_t>(valid) - 1);
   TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
 
   TileUbDataND<float, 1, 64, 1, 64> g_ub_temp;
   TASSIGN(g_ub_temp, GUbAddr + vid * 64 * sizeof(float));
-  set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-  wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-  const float g_last = g_ub.GetValue(static_cast<int32_t>(valid) - 1);
   TADDS(coeff_ub, g_ub_temp, -g_last);
   pipe_barrier(PIPE_V);
   TNEG(coeff_ub, coeff_ub);
@@ -605,8 +718,11 @@ AICORE PTO_INLINE void paired_vec_front(
   } else {
     TEXP(g_ub, g_ub);
   }
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+  wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+  const float exp_g_last =
+      valid == C ? g_last_tail_ub.GetValue(ExpTailElements - 1)
+                 : g_ub.GetValue(static_cast<int32_t>(valid) - 1);
 
   TileUbDataDN<float, HalfC, 1, HalfC, 1> coeff_col_ub;
   TASSIGN(coeff_col_ub, CoeffUbAddr);
@@ -628,19 +744,33 @@ AICORE PTO_INLINE void paired_vec_front(
   TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
   TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);
 
+  // Spill k_tilde before WAIT(FlagBase): ws_k_base is already free from the
+  // prior chunk's KV completion, halving critical-path MTE3 after WAIT.
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+  {
+    GmShape2D k_shape(HalfC, D);
+    GmStride2D k_ws_stride(D);
+    GmTensor2D<ComputeT> k_global(
+        workspace_handle + ws_k_base + vid * HalfC * D, k_shape, k_ws_stride);
+    TSTORE(k_global, k_ub_half);
+  }
+  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+
   wait_flag_dev(FlagBase);
   {
     GmShape2D ws_shape(HalfC, D);
     GmStride2D ws_stride(D);
     GmTensor2D<ComputeT> ws_global(
-        workspace_handle + ws_ws_base + vid * HalfC * D, ws_shape,
-        ws_stride);
+        workspace_handle + ws_ws_base + vid * HalfC * D, ws_shape, ws_stride);
     TLOAD(u_ub_half, ws_global);
   }
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   TCVT(ws_ub, u_ub_half, pto::RoundMode::CAST_NONE);
   TSUB(u_ub, u_ub, ws_ub);
+  pipe_barrier(PIPE_V);
   TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
 
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -651,27 +781,15 @@ AICORE PTO_INLINE void paired_vec_front(
   if (valid_rows > 0) {
     GmShape2D v_shape(valid_rows, D);
     GmStride2D v_gm_stride(v_stride);
-    GmTensor2D<ComputeT> v_global(V_handle + v_offset, v_shape,
-                                 v_gm_stride);
+    GmTensor2D<ComputeT> v_global(V_handle + v_offset, v_shape, v_gm_stride);
     TSTORE(v_global, u_ub_half);
-  }
-  {
-    GmShape2D k_shape(HalfC, D);
-    GmStride2D k_ws_stride(D);
-    GmTensor2D<ComputeT> k_global(
-        workspace_handle + ws_k_base + vid * HalfC * D, k_shape,
-        k_ws_stride);
-    TSTORE(k_global, k_ub_half);
   }
   ffts_cross_core_sync(
       PIPE_MTE3, 1 | (2 << 4) | ((FlagBase + 1) << 8));
 
-  set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-  wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-  const float exp_g_last =
-      valid == C ? g_last_tail_ub.GetValue(ExpTailElements - 1)
-                 : g_ub.GetValue(static_cast<int32_t>(valid) - 1);
   TMULS(state_ub, state_ub, exp_g_last);
+  set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+  wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 }
@@ -679,58 +797,33 @@ AICORE PTO_INLINE void paired_vec_front(
 template <int32_t D, int32_t C, int32_t FlagBase>
 AICORE PTO_INLINE void paired_vec_finish(
     __gm__ ComputeT *S_handle, __gm__ ComputeT *workspace_handle,
-    __gm__ int32_t *h_o_ready_handle, int64_t head,
-    int64_t chunk_offset, int32_t ci, int32_t num_chunks, int32_t H,
-    int32_t vid, int64_t ws_s_base, int64_t ws_kv_base,
-    bool emit_precomputed_qs,
+    int64_t head, int64_t chunk_offset, int32_t ci, int32_t num_chunks,
+    int32_t H, int32_t vid, int64_t ws_kv_base,
     TileUbDataND<float, C / 2, D, C / 2, D> &state_ub,
     TileUbDataND<ComputeT, C / 2, D, C / 2, D> &state_half,
-    TileUbDataND<float, C / 2, D, C / 2, D> &kv_ub,
-    TileUbDataND<int32_t, 1, 8, 1, 8> &h_o_ready_ub)
+    TileUbDataND<float, C / 2, D, C / 2, D> &kv_ub)
 {
   constexpr int32_t HalfC = C / 2;
   constexpr int32_t DD = D * D;
-  constexpr int64_t H_O_READY_STRIDE = 16;
   wait_flag_dev(FlagBase + 2);
-#ifndef MEGA_CHUNK_GDN_A5_GROUP_QK_SKIP_HO_READY
-  if (emit_precomputed_qs && vid == 0) {
-    const int64_t ready_offset = head * H_O_READY_STRIDE;
-    h_o_ready_ub.SetValue(0, ci + 1);
-    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
-    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
-    GmShape2D ready_shape(1, 8);
-    GmStride2D ready_stride(8);
-    GmTensor2D<int32_t> ready_global(h_o_ready_handle + ready_offset,
-                                     ready_shape, ready_stride);
-    TSTORE(ready_global, h_o_ready_ub);
-  }
-#endif
   {
     GmShape2D kv_shape(HalfC, D);
     GmStride2D kv_stride(D);
     GmTensor2D<ComputeT> kv_global(
-        workspace_handle + ws_kv_base + vid * HalfC * D, kv_shape,
-        kv_stride);
+        workspace_handle + ws_kv_base + vid * HalfC * D, kv_shape, kv_stride);
     TLOAD(state_half, kv_global);
   }
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   TCVT(kv_ub, state_half, pto::RoundMode::CAST_NONE);
-  pipe_barrier(PIPE_ALL);
+  pipe_barrier(PIPE_V);
   TADD(state_ub, state_ub, kv_ub);
-  TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+  pipe_barrier(PIPE_V);
 
   if (ci + 1 < num_chunks) {
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    {
-      GmShape2D s_shape(HalfC, D);
-      GmStride2D s_stride(D);
-      GmTensor2D<ComputeT> s_global(
-          workspace_handle + ws_s_base + vid * HalfC * D, s_shape,
-          s_stride);
-      TSTORE(s_global, state_half);
-    }
     const int64_t s_out_offset = ((chunk_offset + ci + 1) * H + head) * DD;
     {
       GmShape2D s_out_shape(HalfC, D);
@@ -742,22 +835,18 @@ AICORE PTO_INLINE void paired_vec_finish(
     }
     ffts_cross_core_sync(
         PIPE_MTE3, 1 | (2 << 4) | ((FlagBase + 3) << 8));
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
   }
 }
-
-template <typename A, typename B>
-struct IsSameCacheT {
-  static constexpr bool value = false;
-};
-template <typename A>
-struct IsSameCacheT<A, A> {
-  static constexpr bool value = true;
-};
 
 template <int32_t D, int32_t C, bool StoreFinalStateCache, typename StateCacheT = float>
 AICORE PTO_INLINE void paired_vec_store_final(
     __gm__ ComputeT *FS_handle, __gm__ StateCacheT *final_state_cache,
-    __gm__ int32_t *state_indices, int64_t head, int32_t H,
+    __gm__ int32_t *state_indices, __gm__ float *carry_out_fp32,
+    int64_t seq_idx, int64_t head, int32_t H,
     int32_t vid, int32_t state_index_stride, int64_t state_cache_slots,
     int64_t output_final_state,
     TileUbDataND<float, C / 2, D, C / 2, D> &state_ub,
@@ -769,13 +858,21 @@ AICORE PTO_INLINE void paired_vec_store_final(
   if (output_final_state == 0) return;
   constexpr int32_t HalfC = C / 2;
   constexpr int32_t DD = D * D;
-  const int64_t eff_ssm_stride = (ssm_slot_stride > 0) ? ssm_slot_stride : (static_cast<int64_t>(H) * DD);
+  const int64_t eff_ssm_stride =
+      (ssm_slot_stride > 0) ? ssm_slot_stride : (static_cast<int64_t>(H) * DD);
   const int32_t min_valid = (global_null != 0) ? 1 : 0;
-  TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
-  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-  if constexpr (StoreFinalStateCache) {
-    const int32_t state_index = state_indices[0] * state_index_stride;
+  if (carry_out_fp32 != nullptr) {
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    const int64_t carry_offset = head * DD + vid * HalfC * D;
+    GmShape2D carry_shape(HalfC, D);
+    GmStride2D carry_stride(D);
+    GmTensor2D<float> carry_global(carry_out_fp32 + carry_offset,
+                                   carry_shape, carry_stride);
+    TSTORE(carry_global, state_ub);
+  } else if constexpr (StoreFinalStateCache) {
+    const int32_t state_index =
+        state_indices[seq_idx] * state_index_stride;
     if (state_index >= min_valid && state_index < state_cache_slots) {
       const int64_t cache_offset =
           static_cast<int64_t>(state_index) * eff_ssm_stride + head * DD +
@@ -784,12 +881,16 @@ AICORE PTO_INLINE void paired_vec_store_final(
       GmStride2D cache_stride(D);
       GmTensor2D<StateCacheT> cache_global(final_state_cache + cache_offset,
                                            cache_shape, cache_stride);
+      TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+      pipe_barrier(PIPE_V);
       if constexpr (IsSameCacheT<StateCacheT, float>::value) {
         TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         TSTORE(cache_global, state_ub);
       } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         TSTORE(cache_global, state_half);
       } else {
         TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
@@ -803,13 +904,19 @@ AICORE PTO_INLINE void paired_vec_store_final(
       }
     }
   } else {
-    const int64_t fs_offset = head * DD + vid * HalfC * D;
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    const int64_t fs_offset = (seq_idx * H + head) * DD + vid * HalfC * D;
     GmShape2D fs_shape(HalfC, D);
     GmStride2D fs_stride(D);
-    GmTensor2D<ComputeT> fs_global(FS_handle + fs_offset, fs_shape,
-                                  fs_stride);
+    GmTensor2D<ComputeT> fs_global(FS_handle + fs_offset, fs_shape, fs_stride);
     TSTORE(fs_global, state_half);
   }
+  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+  set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+  wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
   wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
 }
@@ -819,11 +926,19 @@ AICORE PTO_INLINE void paired_vec_store_final(
 
 #endif
 
+#if defined(__DAV_C220_CUBE__)
+#define GDN_CHUNK_H_KERNEL chunk_h_kernel_aic
+#elif defined(__DAV_C220_VEC__)
+#define GDN_CHUNK_H_KERNEL chunk_h_kernel_aiv
+#else
+#define GDN_CHUNK_H_KERNEL chunk_h_kernel
+#endif
+
 template <int32_t HiddenSize, int32_t ChunkSize,
           bool StoreFinalStateCache = false,
           bool LoadInitialStateCache = false,
           typename StateCacheT = float>
-AICORE void chunk_h_kernel(
+AICORE void GDN_CHUNK_H_KERNEL(
     __gm__ ComputeT *Q_handle, __gm__ ComputeT *K_handle,
     __gm__ ComputeT *W_handle, __gm__ ComputeT *U_handle,
     __gm__ float *G_handle,
@@ -983,176 +1098,111 @@ AICORE void chunk_h_kernel(
 
   int64_t num_seqs = batch_size;
   int64_t total_work = num_seqs * H;
-  const int64_t paired_core_count = total_work - block_num;
-  const int64_t dense_chunk_count = total_tokens / C;
-  constexpr bool use_paired_head_pipeline = false;
+  const int64_t num_waves = (total_work + block_num - 1) / block_num;
 #if defined(MEGA_CHUNK_GDN_A5_PACKED_WUV) && !defined(GDN_A5_KERNEL)
   const bool use_chunk_packed_wuv =
       gdn_sync::CanUseChunkPackedWuv<C>(cu_seqlens, batch_size, total_tokens);
+#else
+  constexpr bool use_chunk_packed_wuv = false;
+#endif
+  const bool emit_precomputed_qs_global =
+      precompute_qs != 0 && C == D && H >= 8 && cu_seqlens != nullptr;
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL) && \
+    defined(MEGA_CHUNK_GDN_H_WS_6_TILES)
+  const bool can_try_paired_head =
+      emit_precomputed_qs_global && h_o_ready_handle == nullptr;
+#else
+  constexpr bool can_try_paired_head = false;
 #endif
 
 #if defined(__DAV_C220_CUBE__)
-  if (use_paired_head_pipeline && cid < paired_core_count) {
-    const int64_t head0 = cid;
-    const int64_t head1 = block_num + cid;
-    const int64_t head_g0 = head0 / GROUP;
-    const int64_t head_g1 = head1 / GROUP;
-    const int64_t bos = static_cast<int64_t>(cu_seqlens[0]);
-    const int64_t slen = static_cast<int64_t>(cu_seqlens[1]) - bos;
-    const int32_t num_chunks = static_cast<int32_t>(slen / C);
-    const int64_t ws_core_offset =
-        static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
-    const int64_t ws_field_span =
-        static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
-    const int64_t ws_slot_span = 4 * ws_field_span;
-    const int64_t ws_ws_base0 = ws_core_offset;
-    const int64_t ws_k_base0 = ws_field_span + ws_core_offset;
-    const int64_t ws_s_base0 = 2 * ws_field_span + ws_core_offset;
-    const int64_t ws_kv_base0 = 3 * ws_field_span + ws_core_offset;
-    const int64_t ws_ws_base1 = ws_slot_span + ws_ws_base0;
-    const int64_t ws_k_base1 = ws_slot_span + ws_k_base0;
-    const int64_t ws_s_base1 = ws_slot_span + ws_s_base0;
-    const int64_t ws_kv_base1 = ws_slot_span + ws_kv_base0;
-    const int64_t v_chunk_stride = static_cast<int64_t>(H) * C * D;
-    const int64_t v_head_base0 = head0 * static_cast<int64_t>(C) * D;
-    const int64_t v_head_base1 = head1 * static_cast<int64_t>(C) * D;
-
-    wait_flag_dev(3);
-#ifdef MEGA_STOP_AFTER_H
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 1) return;
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 10) {
-      ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (0 << 8));
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 12) {
-      const int64_t w_offset = (bos * H + head0) * D;
-      GmShape2D w_shape(C, D);
-      GmStride2D w_stride(H * D);
-      GmTensor2D<ComputeT> w_global(W_handle + w_offset, w_shape, w_stride);
-      DynMatL1<ComputeT, C, D> w_l1_load(C, D);
-      TASSIGN(w_l1_load, D * D * static_cast<int32_t>(sizeof(ComputeT)));
-      TLOAD(w_l1_load, w_global);
-      ffts_cross_core_sync(PIPE_MTE2, 1 | (2 << 4) | (0 << 8));
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 13) {
-      const int64_t w_offset = (bos * H + head0) * D;
-      GmShape2D w_shape(C, D);
-      GmStride2D w_stride(H * D);
-      GmTensor2D<ComputeT> w_global(W_handle + w_offset, w_shape, w_stride);
-      DynMatL1<ComputeT, C, D> w_l1_load(C, D);
-      TASSIGN(w_l1_load, D * D * static_cast<int32_t>(sizeof(ComputeT)));
-      TLOAD(w_l1_load, w_global);
-      set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-      wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-
-      GmShape2D s_shape(D, D);
-      GmStride2D s_stride(D);
-      GmTensor2D<ComputeT> s_global(workspace_handle + ws_s_base0, s_shape,
-                                   s_stride);
-      DynMatL1<ComputeT, D, D> s_l1_load(D, D);
-      TASSIGN(s_l1_load, 0);
-      TLOAD(s_l1_load, s_global);
-      ffts_cross_core_sync(PIPE_MTE2, 1 | (2 << 4) | (0 << 8));
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 15) {
-      const int64_t w_offset = (bos * H + head0) * D;
-      GmShape2D w_shape(C, D);
-      GmStride2D w_stride(H * D);
-      GmTensor2D<ComputeT> w_global(W_handle + w_offset, w_shape, w_stride);
-      DynMatL1<ComputeT, C, D> w_l1_load(C, D);
-      TASSIGN(w_l1_load, D * D * static_cast<int32_t>(sizeof(ComputeT)));
-      TLOAD(w_l1_load, w_global);
-      set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-      wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-
-      GmShape2D s_shape(D, D);
-      GmStride2D s_stride(D);
-      GmTensor2D<ComputeT> s_global(workspace_handle + ws_s_base0, s_shape,
-                                   s_stride);
-      DynMatL1<ComputeT, D, D> s_l1_load(D, D);
-      TASSIGN(s_l1_load, 0);
-      TLOAD(s_l1_load, s_global);
-      set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-      wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-
-      TileMatL0A<ComputeT, C, D, C, D> w_l0a;
-      TileMatL0B<ComputeT, D, D, D, D> s_l0b;
-      TASSIGN(w_l0a, 0);
-      TASSIGN(s_l0b, 0);
-      set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
-      wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
-      ffts_cross_core_sync(PIPE_MTE2, 1 | (2 << 4) | (0 << 8));
-      return;
-    }
-#endif
-    for (int32_t ci = 0; ci < num_chunks; ++ci) {
-      const int64_t chunk_start = bos + static_cast<int64_t>(ci) * C;
-      paired_cube_ws<D, C, 0, false, true>(
-          W_handle, workspace_handle, head0, chunk_start, C, H, ws_ws_base0,
-          ws_s_base0, s_l1, w_l1, ws_l0);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 2 ||
-                    GDN_PAIR_DEBUG_STAGE == 8 ||
-                    GDN_PAIR_DEBUG_STAGE == 9 ||
-                    GDN_PAIR_DEBUG_STAGE == 11 ||
-                    GDN_PAIR_DEBUG_STAGE == 14 ||
-                    GDN_PAIR_DEBUG_STAGE == 15)
-        return;
-#endif
-      paired_cube_qs<D, C>(Q_handle, S_handle, head0, head_g0, chunk_start, 0,
-                           ci, C, H, Hg, s_l1, q_l1, ws_l0);
-
-      paired_cube_ws<D, C, 4, false, false>(
-          W_handle, workspace_handle, head1, chunk_start, C, H, ws_ws_base1,
-          ws_s_base1, s_l1, w_l1, ws_l0);
-      wait_flag_dev(1);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 3) return;
-#endif
-      ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (4 << 8));
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 4) return;
-#endif
-      paired_cube_qs<D, C>(Q_handle, S_handle, head1, head_g1, chunk_start, 0,
-                           ci, C, H, Hg, s_l1, q_l1, ws_l0);
-
-      paired_cube_kv<D, C, 0, false, false>(
-          V_handle, workspace_handle, C, D,
-          v_head_base0 + static_cast<int64_t>(ci) * v_chunk_stride,
-          ws_k_base0, ws_kv_base0, k_l1, v_l1, kv_l0);
-      wait_flag_dev(5);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 5) return;
-#endif
-      ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (2 << 8));
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 6) return;
-#endif
-
-      paired_cube_kv<D, C, 4, false, false>(
-          V_handle, workspace_handle, C, D,
-          v_head_base1 + static_cast<int64_t>(ci) * v_chunk_stride,
-          ws_k_base1, ws_kv_base1, k_l1, v_l1, kv_l0);
-      if (ci + 1 < num_chunks) {
-        wait_flag_dev(3);
-      }
-      ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (6 << 8));
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 7) return;
-#endif
-      if (ci + 1 < num_chunks) {
-        wait_flag_dev(7);
-      }
-    }
-#ifndef MEGA_STOP_AFTER_H
-    wait_flag_dev(7);
-#endif
-  } else {
-  for (int64_t wi = 0; wi < (total_work + block_num - 1) / block_num; ++wi) {
-    int64_t pid = wi * block_num + cid;
+  for (int64_t wi = 0; wi < num_waves; ) {
+    const int64_t pid = wi * block_num + cid;
     if (pid >= total_work) break;
+
+    if (can_try_paired_head && (wi + 1) < num_waves &&
+        (pid + block_num) < total_work) {
+      const ChunkHWorkItem w0 =
+          ResolveChunkHWorkItem<C>(pid, H, GROUP, cu_seqlens, seq_len);
+      const ChunkHWorkItem w1 = ResolveChunkHWorkItem<C>(
+          pid + block_num, H, GROUP, cu_seqlens, seq_len);
+      if (w0.num_chunks > 0 && w0.num_chunks == w1.num_chunks &&
+          (w0.slen % C) == 0 && (w1.slen % C) == 0) {
+        const int32_t num_chunks = static_cast<int32_t>(w0.num_chunks);
+        const int64_t ws_core_offset =
+            static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
+        const int64_t ws_field_span =
+            static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
+        // 6-tile paired layout (S_i flows directly through S_handle):
+        //   slot 0: [ws_ws0, ws_k0, ws_kv0]
+        //   slot 1: [ws_ws1, ws_k1, ws_kv1]
+        const int64_t ws_ws_base0 = ws_core_offset;
+        const int64_t ws_k_base0 = ws_field_span + ws_core_offset;
+        const int64_t ws_kv_base0 = 2 * ws_field_span + ws_core_offset;
+        const int64_t ws_ws_base1 = 3 * ws_field_span + ws_core_offset;
+        const int64_t ws_k_base1 = 4 * ws_field_span + ws_core_offset;
+        const int64_t ws_kv_base1 = 5 * ws_field_span + ws_core_offset;
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+        constexpr int32_t v_stride = D;
+        const int64_t v_head_base0 =
+            use_chunk_packed_wuv
+                ? (w0.chunk_offset * H + w0.head) * static_cast<int64_t>(C) * D
+                : (w0.head * total_tokens + w0.bos) * static_cast<int64_t>(D);
+        const int64_t v_head_base1 =
+            use_chunk_packed_wuv
+                ? (w1.chunk_offset * H + w1.head) * static_cast<int64_t>(C) * D
+                : (w1.head * total_tokens + w1.bos) * static_cast<int64_t>(D);
+        const int64_t v_chunk_stride =
+            use_chunk_packed_wuv
+                ? (static_cast<int64_t>(H) * C * D)
+                : (static_cast<int64_t>(C) * D);
+#else
+        const bool use_packed_v = batch_size == 1;
+        const int32_t v_stride = use_packed_v ? D : BSND_QKV_STRIDE;
+        const int64_t v_head_base0 =
+            use_packed_v
+                ? (w0.chunk_offset * H + w0.head) * static_cast<int64_t>(C) * D
+                : (w0.bos * H + w0.head) * static_cast<int64_t>(D);
+        const int64_t v_head_base1 =
+            use_packed_v
+                ? (w1.chunk_offset * H + w1.head) * static_cast<int64_t>(C) * D
+                : (w1.bos * H + w1.head) * static_cast<int64_t>(D);
+        const int64_t v_chunk_stride = static_cast<int64_t>(H) * C * D;
+#endif
+        for (int32_t ci = 0; ci < num_chunks; ++ci) {
+          const int64_t chunk_start0 = w0.bos + static_cast<int64_t>(ci) * C;
+          const int64_t chunk_start1 = w1.bos + static_cast<int64_t>(ci) * C;
+          paired_cube_ws<D, C, 0, true, true>(
+              W_handle, S_handle, workspace_handle, w0.head, chunk_start0,
+              w0.chunk_offset, ci, C, H, total_tokens, use_chunk_packed_wuv,
+              ws_ws_base0, s_l1, w_l1, ws_l0);
+          paired_cube_qs<D, C>(Q_handle, S_handle, w0.head, w0.head_g,
+                               chunk_start0, w0.chunk_offset, ci, C, H, Hg,
+                               s_l1, q_l1, ws_l0);
+
+          paired_cube_ws<D, C, 4, true, true>(
+              W_handle, S_handle, workspace_handle, w1.head, chunk_start1,
+              w1.chunk_offset, ci, C, H, total_tokens, use_chunk_packed_wuv,
+              ws_ws_base1, s_l1, w_l1, ws_l0);
+          paired_cube_qs<D, C>(Q_handle, S_handle, w1.head, w1.head_g,
+                               chunk_start1, w1.chunk_offset, ci, C, H, Hg,
+                               s_l1, q_l1, ws_l0);
+
+          paired_cube_kv<D, C, 0, true, true>(
+              V_handle, workspace_handle, C, v_stride,
+              v_head_base0 + static_cast<int64_t>(ci) * v_chunk_stride,
+              ws_k_base0, ws_kv_base0, k_l1, v_l1, kv_l0);
+
+          paired_cube_kv<D, C, 4, true, true>(
+              V_handle, workspace_handle, C, v_stride,
+              v_head_base1 + static_cast<int64_t>(ci) * v_chunk_stride,
+              ws_k_base1, ws_kv_base1, k_l1, v_l1, kv_l0);
+        }
+        wi += 2;
+        continue;
+      }
+    }
+    ++wi;
 
     int64_t head = pid % H;
     int64_t head_g = head / GROUP;
@@ -1443,127 +1493,111 @@ AICORE void chunk_h_kernel(
       ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (2 << 8));
     }
   }
-  }
 #endif
 #if defined(__DAV_C220_VEC__)
   set_mask_norm();
   set_vector_mask(-1, -1);
 
-  if (use_paired_head_pipeline && cid < paired_core_count) {
-    const int64_t head0 = cid;
-    const int64_t head1 = block_num + cid;
-    const int64_t head_g0 = head0 / GROUP;
-    const int64_t head_g1 = head1 / GROUP;
-    const int64_t bos = static_cast<int64_t>(cu_seqlens[0]);
-    const int64_t slen = static_cast<int64_t>(cu_seqlens[1]) - bos;
-    const int32_t num_chunks = static_cast<int32_t>(slen / C);
-    const int64_t ws_core_offset =
-        static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
-    const int64_t ws_field_span =
-        static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
-    const int64_t ws_slot_span = 4 * ws_field_span;
-    const int64_t ws_ws_base0 = ws_core_offset;
-    const int64_t ws_k_base0 = ws_field_span + ws_core_offset;
-    const int64_t ws_s_base0 = 2 * ws_field_span + ws_core_offset;
-    const int64_t ws_kv_base0 = 3 * ws_field_span + ws_core_offset;
-    const int64_t ws_ws_base1 = ws_slot_span + ws_ws_base0;
-    const int64_t ws_k_base1 = ws_slot_span + ws_k_base0;
-    const int64_t ws_s_base1 = ws_slot_span + ws_s_base0;
-    const int64_t ws_kv_base1 = ws_slot_span + ws_kv_base0;
-    const int64_t v_chunk_stride = static_cast<int64_t>(H) * C * D;
-    const int64_t v_head_base0 = head0 * static_cast<int64_t>(C) * D;
-    const int64_t v_head_base1 = head1 * static_cast<int64_t>(C) * D;
-
-    paired_vec_init_zero<D, C, 0, true>(
-        S_handle, workspace_handle, head0, 0, H, vid, ws_s_base0,
-        s_ub, s_ub_half);
-    paired_vec_init_zero<D, C, 0, false>(
-        S_handle, workspace_handle, head1, 0, H, vid, ws_s_base1,
-        s_alt_ub, s_ub_half);
-#ifdef MEGA_STOP_AFTER_H
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 1) return;
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 14 ||
-                  GDN_PAIR_DEBUG_STAGE == 15) {
-      wait_flag_dev(0);
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 10) {
-      wait_flag_dev(0);
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 12) {
-      wait_flag_dev(0);
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 13) {
-      wait_flag_dev(0);
-      return;
-    }
-    if constexpr (GDN_PAIR_DEBUG_STAGE == 2 ||
-                  GDN_PAIR_DEBUG_STAGE == 8 ||
-                  GDN_PAIR_DEBUG_STAGE == 9 ||
-                  GDN_PAIR_DEBUG_STAGE == 11) {
-      wait_flag_dev(0);
-      return;
-    }
-#endif
-
-    for (int32_t ci = 0; ci < num_chunks; ++ci) {
-      const int64_t chunk_start = bos + static_cast<int64_t>(ci) * C;
-      paired_vec_front<D, C, 0, G_UB, COEFF_UB, U_UB>(
-          K_handle, U_handle, G_handle, V_handle, workspace_handle, head0,
-          head_g0, chunk_start, C, ci, H, Hg, total_tokens, vid, D,
-          v_head_base0, v_chunk_stride, ws_ws_base0, ws_k_base0, s_ub,
-          k_ub_half, g_ub, u_ub_half, k_ub, g_last_tail_ub, coeff_ub,
-          u_ub, ws_ub);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 3) return;
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 4) {
-        wait_flag_dev(4);
-        return;
-      }
-#endif
-      paired_vec_front<D, C, 4, G_UB, COEFF_UB, U_UB>(
-          K_handle, U_handle, G_handle, V_handle, workspace_handle, head1,
-          head_g1, chunk_start, C, ci, H, Hg, total_tokens, vid, D,
-          v_head_base1, v_chunk_stride, ws_ws_base1, ws_k_base1, s_alt_ub,
-          k_ub_half, g_ub, u_ub_half, k_ub, g_last_tail_ub, coeff_ub,
-          u_ub, ws_ub);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 5) return;
-#endif
-      paired_vec_finish<D, C, 0>(
-          S_handle, workspace_handle, h_o_ready_handle, head0, 0, ci,
-          num_chunks, H, vid, ws_s_base0, ws_kv_base0, true, s_ub,
-          s_ub_half, kv_ub, h_o_ready_ub);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 6) return;
-#endif
-      paired_vec_finish<D, C, 4>(
-          S_handle, workspace_handle, h_o_ready_handle, head1, 0, ci,
-          num_chunks, H, vid, ws_s_base1, ws_kv_base1, true, s_alt_ub,
-          s_ub_half, kv_ub, h_o_ready_ub);
-#ifdef MEGA_STOP_AFTER_H
-      if constexpr (GDN_PAIR_DEBUG_STAGE == 7) return;
-#endif
-    }
-
-    paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
-        FS_handle, final_state_cache, state_indices, head0, H, vid,
-        state_index_stride, state_cache_slots, output_final_state, s_ub,
-        s_ub_half, S_UB_HALF, ssm_slot_stride, global_null);
-    paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
-        FS_handle, final_state_cache, state_indices, head1, H, vid,
-        state_index_stride, state_cache_slots, output_final_state, s_alt_ub,
-        s_ub_half, S_UB_HALF, ssm_slot_stride, global_null);
-#ifndef MEGA_STOP_AFTER_H
-    ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (7 << 8));
-#endif
-  } else {
   // Vec owns the running recurrent state S_i and updates it after every chunk.
-  for (int64_t wi = 0; wi < (total_work + block_num - 1) / block_num; ++wi) {
-    int64_t pid = wi * block_num + cid;
+  for (int64_t wi = 0; wi < num_waves; ) {
+    const int64_t pid = wi * block_num + cid;
     if (pid >= total_work) break;
+
+    if (can_try_paired_head && (wi + 1) < num_waves &&
+        (pid + block_num) < total_work) {
+      const ChunkHWorkItem w0 =
+          ResolveChunkHWorkItem<C>(pid, H, GROUP, cu_seqlens, seq_len);
+      const ChunkHWorkItem w1 = ResolveChunkHWorkItem<C>(
+          pid + block_num, H, GROUP, cu_seqlens, seq_len);
+      if (w0.num_chunks > 0 && w0.num_chunks == w1.num_chunks &&
+          (w0.slen % C) == 0 && (w1.slen % C) == 0) {
+        const int32_t num_chunks = static_cast<int32_t>(w0.num_chunks);
+        const int64_t ws_core_offset =
+            static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
+        const int64_t ws_field_span =
+            static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
+        const int64_t ws_ws_base0 = ws_core_offset;
+        const int64_t ws_k_base0 = ws_field_span + ws_core_offset;
+        const int64_t ws_kv_base0 = 2 * ws_field_span + ws_core_offset;
+        const int64_t ws_ws_base1 = 3 * ws_field_span + ws_core_offset;
+        const int64_t ws_k_base1 = 4 * ws_field_span + ws_core_offset;
+        const int64_t ws_kv_base1 = 5 * ws_field_span + ws_core_offset;
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+        constexpr int32_t v_stride = D;
+        const int64_t v_head_base0 =
+            use_chunk_packed_wuv
+                ? (w0.chunk_offset * H + w0.head) * static_cast<int64_t>(C) * D
+                : (w0.head * total_tokens + w0.bos) * static_cast<int64_t>(D);
+        const int64_t v_head_base1 =
+            use_chunk_packed_wuv
+                ? (w1.chunk_offset * H + w1.head) * static_cast<int64_t>(C) * D
+                : (w1.head * total_tokens + w1.bos) * static_cast<int64_t>(D);
+        const int64_t v_chunk_stride =
+            use_chunk_packed_wuv
+                ? (static_cast<int64_t>(H) * C * D)
+                : (static_cast<int64_t>(C) * D);
+#else
+        const bool use_packed_v = batch_size == 1;
+        const int32_t v_stride = use_packed_v ? D : BSND_QKV_STRIDE;
+        const int64_t v_head_base0 =
+            use_packed_v
+                ? (w0.chunk_offset * H + w0.head) * static_cast<int64_t>(C) * D
+                : (w0.bos * H + w0.head) * static_cast<int64_t>(D);
+        const int64_t v_head_base1 =
+            use_packed_v
+                ? (w1.chunk_offset * H + w1.head) * static_cast<int64_t>(C) * D
+                : (w1.bos * H + w1.head) * static_cast<int64_t>(D);
+        const int64_t v_chunk_stride = static_cast<int64_t>(H) * C * D;
+#endif
+        paired_vec_init<D, C, 0, LoadInitialStateCache, StateCacheT>(
+            S_handle, H0_handle, initial_state_cache, initial_state_indices,
+            carry_in_fp32, has_initial_state, w0.seq_idx, w0.head,
+            w0.chunk_offset, H, vid, state_cache_slots, ssm_slot_stride,
+            global_null, S_UB_HALF, s_ub, s_ub_half);
+        paired_vec_init<D, C, 4, LoadInitialStateCache, StateCacheT>(
+            S_handle, H0_handle, initial_state_cache, initial_state_indices,
+            carry_in_fp32, has_initial_state, w1.seq_idx, w1.head,
+            w1.chunk_offset, H, vid, state_cache_slots, ssm_slot_stride,
+            global_null, S_UB_HALF, s_alt_ub, s_ub_half);
+
+        for (int32_t ci = 0; ci < num_chunks; ++ci) {
+          const int64_t chunk_start0 = w0.bos + static_cast<int64_t>(ci) * C;
+          const int64_t chunk_start1 = w1.bos + static_cast<int64_t>(ci) * C;
+          paired_vec_front<D, C, 0, G_UB, COEFF_UB, U_UB>(
+              K_handle, U_handle, G_handle, V_handle, workspace_handle,
+              w0.head, w0.head_g, chunk_start0, w0.chunk_offset, C, ci, H, Hg,
+              total_tokens, vid, use_chunk_packed_wuv, v_stride, v_head_base0,
+              v_chunk_stride, ws_ws_base0, ws_k_base0, s_ub, k_ub_half, g_ub,
+              u_ub_half, k_ub, g_last_tail_ub, coeff_ub, u_ub, ws_ub);
+          paired_vec_front<D, C, 4, G_UB, COEFF_UB, U_UB>(
+              K_handle, U_handle, G_handle, V_handle, workspace_handle,
+              w1.head, w1.head_g, chunk_start1, w1.chunk_offset, C, ci, H, Hg,
+              total_tokens, vid, use_chunk_packed_wuv, v_stride, v_head_base1,
+              v_chunk_stride, ws_ws_base1, ws_k_base1, s_alt_ub, k_ub_half,
+              g_ub, u_ub_half, k_ub, g_last_tail_ub, coeff_ub, u_ub, ws_ub);
+          paired_vec_finish<D, C, 0>(
+              S_handle, workspace_handle, w0.head, w0.chunk_offset, ci,
+              num_chunks, H, vid, ws_kv_base0, s_ub, s_ub_half, kv_ub);
+          paired_vec_finish<D, C, 4>(
+              S_handle, workspace_handle, w1.head, w1.chunk_offset, ci,
+              num_chunks, H, vid, ws_kv_base1, s_alt_ub, s_ub_half, kv_ub);
+        }
+
+        paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
+            FS_handle, final_state_cache, state_indices, carry_out_fp32,
+            w0.seq_idx, w0.head, H, vid, state_index_stride, state_cache_slots,
+            output_final_state, s_ub, s_ub_half, S_UB_HALF, ssm_slot_stride,
+            global_null);
+        paired_vec_store_final<D, C, StoreFinalStateCache, StateCacheT>(
+            FS_handle, final_state_cache, state_indices, carry_out_fp32,
+            w1.seq_idx, w1.head, H, vid, state_index_stride, state_cache_slots,
+            output_final_state, s_alt_ub, s_ub_half, S_UB_HALF, ssm_slot_stride,
+            global_null);
+        wi += 2;
+        continue;
+      }
+    }
+    ++wi;
 
     int64_t head = pid % H;
     int64_t head_g = head / GROUP;
@@ -1901,7 +1935,6 @@ AICORE void chunk_h_kernel(
         TEXPANDS(u_ub, 0.0f);
         TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
       }
-
       TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
 
       TileUbDataND<float, 1, 64, 1, 64> g_ub_temp;
@@ -2378,6 +2411,7 @@ AICORE void chunk_h_kernel(
       wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
     }
   }
-  }
 #endif
 }
+
+#undef GDN_CHUNK_H_KERNEL

@@ -180,11 +180,13 @@ struct MegaGdnPrefillOpKernelTilingData {
 #define MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_KK
 #define MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_QK
 #define MEGA_CHUNK_GDN_A5_PACKED_WUV
+#define MEGA_CHUNK_GDN_H_WS_6_TILES
 #endif
 // The included helpers keep the public BF16 boundary and cast into FP16 on
 // A2/A3.
 #include "../../mega_chunk_gdn/op_kernel/mega_chunk_gdn.cpp"
 #if defined(GDN_PREFILL_ARCH_A2A3)
+#undef MEGA_CHUNK_GDN_H_WS_6_TILES
 #undef MEGA_CHUNK_GDN_A5_PACKED_WUV
 #undef MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_QK
 #undef MEGA_CHUNK_GDN_MULTI_BATCH_GROUP_KK
@@ -499,6 +501,15 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 ? reinterpret_cast<__gm__ float *>(win_ssm_fp32_ptr)
                 : nullptr;
 
+        // On A2/A3 with EnableHoOverlap=false, kkt_workspace_ptr and
+        // h_workspace_ptr are contiguous and dead during chunk_h, providing
+        // >= block_dim * 264 KiB (>= 6 padded 33.28 KiB tiles/block) for
+        // dual-head paired chunk_h with zero extra workspace memory.
+#if defined(GDN_PREFILL_ARCH_A2A3)
+        GM_ADDR h_stage_ws_ptr = kkt_workspace_ptr;
+#else
+        GM_ADDR h_stage_ws_ptr = h_workspace_ptr;
+#endif
         if (TILING_KEY_IS(101)) {
             qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, half, true>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
@@ -507,7 +518,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
                 u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
                 1, kkt_workspace_ptr,
-                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
                 o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
                 static_cast<int32_t>(heads), num_key_heads, batch_size,
                 static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
@@ -526,7 +537,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
                 u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
                 1, kkt_workspace_ptr,
-                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
                 o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
                 static_cast<int32_t>(heads), num_key_heads, batch_size,
                 static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
@@ -545,7 +556,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
                 u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
                 1, kkt_workspace_ptr,
-                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
                 o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
                 static_cast<int32_t>(heads), num_key_heads, batch_size,
                 static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
