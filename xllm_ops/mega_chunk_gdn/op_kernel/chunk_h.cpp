@@ -661,6 +661,9 @@ AICORE PTO_INLINE void paired_vec_front(
                                g_shape, g_stride);
     TLOAD(g_ub, g_global);
   }
+  set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
   int64_t u_offset;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
 #if !defined(GDN_A5_KERNEL)
@@ -697,13 +700,13 @@ AICORE PTO_INLINE void paired_vec_front(
     TEXPANDS(u_ub, 0.0f);
     TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
   }
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-  set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-  wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
 
-  // Read g_last directly after G MTE2 load (zero stall on TCVT(k_ub)).
+  // Read g_last directly after G MTE2 load (overlaps U load with K math).
+  wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
   const float g_last = g_ub.GetValue(static_cast<int32_t>(valid) - 1);
+
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
 
   TileUbDataND<float, 1, 64, 1, 64> g_ub_temp;
@@ -742,6 +745,9 @@ AICORE PTO_INLINE void paired_vec_front(
 #endif
   pipe_barrier(PIPE_V);
   TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+
+  // U load overlapped with K-scaling math above; wait now before TCVT(u_ub).
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
   TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);
 
   // Spill k_tilde before WAIT(FlagBase): ws_k_base is already free from the
@@ -790,8 +796,6 @@ AICORE PTO_INLINE void paired_vec_front(
   TMULS(state_ub, state_ub, exp_g_last);
   set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
   wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 }
 
 template <int32_t D, int32_t C, int32_t FlagBase>
@@ -1880,6 +1884,10 @@ AICORE void GDN_CHUNK_H_KERNEL(
 
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+#endif
 
     for (int32_t ci = 0; ci < static_cast<int32_t>(num_chunks); ++ci) {
       int64_t chunk_start = bos + static_cast<int64_t>(ci) * C;
@@ -1925,9 +1933,11 @@ AICORE void GDN_CHUNK_H_KERNEL(
         DynVecTile<ComputeT, HalfC, D, pto::PadValue::Zero> u_load(valid_rows, D);
         TASSIGN(u_load, U_UB_HALF);
         TLOAD(u_load, u_global);
+#if !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
         if (valid_rows != HalfC) {
           TFILLPAD_INPLACE(u_ub_half, u_load);
         }
+#endif
       } else {
         // No live rows for this stripe in the current chunk; keep the tile
         // explicitly zero-padded so the remainder of the recurrence logic can
@@ -1935,6 +1945,70 @@ AICORE void GDN_CHUNK_H_KERNEL(
         TEXPANDS(u_ub, 0.0f);
         TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
       }
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+      // g_ub was synced via MTE2->S; read g_last before TCVT(k_ub) to avoid
+      // stalling PIPE_S on 8192-element vector cast.
+      float g_last = g_ub.GetValue(static_cast<int32_t>(valid) - 1);
+      TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
+
+      TileUbDataND<float, 1, 64, 1, 64> g_ub_temp;
+      TASSIGN(g_ub_temp, G_UB + vid * 64 * sizeof(float));
+      TADDS(coeff_ub, g_ub_temp, -g_last);
+      pipe_barrier(PIPE_V);
+      TNEG(coeff_ub, coeff_ub);
+      pipe_barrier(PIPE_V);
+      TEXP(coeff_ub, coeff_ub);
+      if (valid == C) {
+        TEXP(g_last_tail_ub, g_last_tail_ub);
+      } else {
+        TEXP(g_ub, g_ub);
+      }
+      set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+      float exp_g_last =
+          valid == C ? g_last_tail_ub.GetValue(ExpTailElements - 1)
+                     : g_ub.GetValue(static_cast<int32_t>(valid) - 1);
+
+      TileUbDataDN<float, HalfC, 1, HalfC, 1> coeff_col_ub;
+      TASSIGN(coeff_col_ub, COEFF_UB);
+      pipe_barrier(PIPE_V);
+      TileUbDataND<float, HalfC, 8, HalfC, 8> coeff_blocks_ub;
+      TASSIGN(coeff_blocks_ub, U_UB);
+      TROWEXPAND(coeff_blocks_ub, coeff_col_ub);
+      pipe_barrier(PIPE_V);
+      TROWEXPANDMUL(k_ub, k_ub, coeff_blocks_ub);
+      pipe_barrier(PIPE_V);
+      TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+      if (valid_rows > 0 && valid_rows != HalfC) {
+        DynVecTile<ComputeT, HalfC, D, pto::PadValue::Zero> u_live_h(
+            valid_rows, D);
+        TASSIGN(u_live_h, U_UB_HALF);
+        TFILLPAD_INPLACE(u_ub_half, u_live_h);
+        pipe_barrier(PIPE_V);
+      }
+      TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);
+
+      // Spill k_tilde before wait_flag_dev(0) so MTE3 overlaps Cube WS and
+      // leaves only V_new on the critical flag-0 -> flag-1 path.
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+      {
+        GmShape2D k_shape(HalfC, D);
+        GmStride2D k_stride(D);
+        GmTensor2D<ComputeT> k_global(
+            workspace_handle + ws_k_base + vid * HalfC * D, k_shape, k_stride);
+        DynVecTile<ComputeT, HalfC, D> k_store(HalfC, D);
+        TASSIGN(k_store, K_UB_HALF);
+        TSTORE(k_global, k_store);
+      }
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+
+      wait_flag_dev(0);
+#else
       TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
 
       TileUbDataND<float, 1, 64, 1, 64> g_ub_temp;
@@ -1965,17 +2039,6 @@ AICORE void GDN_CHUNK_H_KERNEL(
 
       TileUbDataDN<float, HalfC, 1, HalfC, 1> coeff_col_ub;
       TASSIGN(coeff_col_ub, COEFF_UB);
-#if defined(PTO_NPU_ARCH_A2A3)
-      pipe_barrier(PIPE_V);
-      TileUbDataND<float, HalfC, 8, HalfC, 8> coeff_blocks_ub;
-      TASSIGN(coeff_blocks_ub, U_UB);
-      // Broadcast one decay scalar per token row to [HalfC, 8] via VBRCB
-      // (zero V->S scalar readback), then scale K via stride-0 row-broadcast.
-      TROWEXPAND(coeff_blocks_ub, coeff_col_ub);
-      pipe_barrier(PIPE_V);
-      // `k_ub` now holds k_tilde = exp(g_last - g_i) * K_i.
-      TROWEXPANDMUL(k_ub, k_ub, coeff_blocks_ub);
-#else
       TileUbDataND<float, HalfC, D, HalfC, D> coeff_2d_ub;
       TASSIGN(coeff_2d_ub, U_UB);
       // Broadcast one decay scalar per token row across the D feature columns:
@@ -1984,12 +2047,12 @@ AICORE void GDN_CHUNK_H_KERNEL(
       pipe_barrier(PIPE_V);
       // `k_ub` now holds k_tilde = exp(g_last - g_i) * K_i.
       TMUL(k_ub, k_ub, coeff_2d_ub);
-#endif
       pipe_barrier(PIPE_V);
       TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
       TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);
 
       wait_flag_dev(0);
+#endif
 #if defined(GDN_A5_KERNEL) && \
     defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
       dcci((__gm__ void *)0, ENTIRE_DATA_CACHE);
@@ -2057,8 +2120,9 @@ AICORE void GDN_CHUNK_H_KERNEL(
         TSTORE(v_global, v_store);
       }
 
-      // Spill both V_i_new and k_i_tilde so the Cube stage can form
-      // k_i_tilde^T @ V_i_new for this chunk.
+      // Spill V_i_new (and k_i_tilde on non-A2A3; A2/A3 already spilled
+      // k_i_tilde before wait_flag_dev(0) above).
+#if !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
       {
         GmShape2D k_shape(HalfC, D);
         GmStride2D k_stride(D);
@@ -2069,6 +2133,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
         TASSIGN(k_store, K_UB_HALF);
         TSTORE(k_global, k_store);
       }
+#endif
 
 #if defined(GDN_A5_KERNEL) && \
     defined(MEGA_CHUNK_GDN_A5_HO_OVERLAP)
@@ -2089,12 +2154,14 @@ AICORE void GDN_CHUNK_H_KERNEL(
 #endif
       ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (1 << 8));
 
+#if !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
       set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
       wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
       float exp_g_last =
           valid == C
               ? g_last_tail_ub.GetValue(ExpTailElements - 1)
               : g_ub.GetValue(static_cast<int32_t>(valid) - 1);
+#endif
       // Carry the recurrence across chunks: S_{i+1} = exp(g_last) * S_i + K_i^T V_i.
 #if defined(GDN_A5_KERNEL)
       for (int32_t row = 0; row < HalfC; ++row) {
@@ -2106,6 +2173,10 @@ AICORE void GDN_CHUNK_H_KERNEL(
       TMULS(s_ub, s_ub, exp_g_last);
 #endif
 
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+#endif
       set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 
@@ -2294,6 +2365,10 @@ AICORE void GDN_CHUNK_H_KERNEL(
       if (ci + 1 < static_cast<int32_t>(num_chunks)) {
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+#endif
       }
     }
     }

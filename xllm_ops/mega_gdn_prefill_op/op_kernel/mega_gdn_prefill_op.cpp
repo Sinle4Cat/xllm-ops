@@ -506,7 +506,11 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         // >= block_dim * 264 KiB (>= 6 padded 33.28 KiB tiles/block) for
         // dual-head paired chunk_h with zero extra workspace memory.
 #if defined(GDN_PREFILL_ARCH_A2A3)
-        GM_ADDR h_stage_ws_ptr = kkt_workspace_ptr;
+        GM_ADDR h_stage_ws_ptr =
+            (static_cast<uint64_t>(batch_size) * heads >
+             static_cast<uint64_t>(block_dim))
+                ? kkt_workspace_ptr
+                : h_workspace_ptr;
 #else
         GM_ADDR h_stage_ws_ptr = h_workspace_ptr;
 #endif
