@@ -844,6 +844,12 @@ AICORE void GDN_WY_FAST_KERNEL(
 
   // Vec prepares the two reweighted A workspaces (`A2` and `A1`) that the
   // Cube phase consumes later.
+#if defined(MEGA_CHUNK_GDN_PACKED_A) && !defined(GDN_A5_KERNEL)
+  const bool use_packed_a = gdn_sync::CanUseChunkPackedWuv<ChunkSize>(
+      cu_seqlens, batch_size, total_tokens);
+#else
+  constexpr bool use_packed_a = false;
+#endif
   if (cu_seqlens == nullptr) {
     bool first_iter = true;
     int64_t gi = 0;
@@ -914,12 +920,18 @@ AICORE void GDN_WY_FAST_KERNEL(
             // would leak garbage into ragged tails and cross-sequence boundaries.
             if (local_rows > 0) {
               int64_t a_gm_offset =
-                  ((chunk_token_start +
-                   static_cast<int64_t>(vid) * HalfChunk) *
-                   H + head_idx) *
-                  static_cast<int64_t>(ChunkSize);
+                  use_packed_a
+                      ? ((((chunk_token_start / ChunkSize) * H + head_idx) *
+                              static_cast<int64_t>(ChunkSize) +
+                          static_cast<int64_t>(vid) * HalfChunk) *
+                         static_cast<int64_t>(ChunkSize))
+                      : (((chunk_token_start +
+                           static_cast<int64_t>(vid) * HalfChunk) *
+                              H +
+                          head_idx) *
+                         static_cast<int64_t>(ChunkSize));
               GmShape2D a_shape(local_rows, valid_rows);
-              GmStride2D a_stride(H * ChunkSize);
+              GmStride2D a_stride(use_packed_a ? ChunkSize : (H * ChunkSize));
               GmTensor2D<ComputeT> a_global(A_handle + a_gm_offset, a_shape,
                                         a_stride);
               DynVecTile<ComputeT, HalfChunk, ChunkSize, pto::PadValue::Zero> a_load(
@@ -1122,12 +1134,18 @@ AICORE void GDN_WY_FAST_KERNEL(
 #endif
             if (local_rows > 0) {
               int64_t a_gm_offset =
-                  ((chunk_token_start +
-                   static_cast<int64_t>(vid) * HalfChunk) *
-                   H + head_idx) *
-                  static_cast<int64_t>(ChunkSize);
+                  use_packed_a
+                      ? ((((chunk_token_start / ChunkSize) * H + head_idx) *
+                              static_cast<int64_t>(ChunkSize) +
+                          static_cast<int64_t>(vid) * HalfChunk) *
+                         static_cast<int64_t>(ChunkSize))
+                      : (((chunk_token_start +
+                           static_cast<int64_t>(vid) * HalfChunk) *
+                              H +
+                          head_idx) *
+                         static_cast<int64_t>(ChunkSize));
               GmShape2D a_shape(local_rows, valid_rows);
-              GmStride2D a_stride(H * ChunkSize);
+              GmStride2D a_stride(use_packed_a ? ChunkSize : (H * ChunkSize));
               GmTensor2D<ComputeT> a_global(A_handle + a_gm_offset, a_shape,
                                         a_stride);
               DynVecTile<ComputeT, HalfChunk, ChunkSize, pto::PadValue::Zero> a_load(

@@ -859,9 +859,8 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
     uint32_t producer_group_count = 0;
     uint32_t producer_tile_count = 0;
     if constexpr (WaitForKktReady) {
-        static_assert(IsBSND && (NumTilesPerCubeIter == 2 ||
-                                 NumTilesPerCubeIter == 3),
-                      "KKT-Solve pipeline requires grouped BSND Solve.");
+        static_assert(NumTilesPerCubeIter == 2 || NumTilesPerCubeIter == 3,
+                      "KKT-Solve pipeline requires grouped Solve.");
         const uint32_t total_groups = total_tiles / NumTilesPerCubeIter;
         if (core_id >= total_groups) {
             return;

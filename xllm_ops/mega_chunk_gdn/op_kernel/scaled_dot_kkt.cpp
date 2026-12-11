@@ -369,6 +369,12 @@ AICORE PTO_INLINE void kkt_kernel(
   // AI cores split work round-robin, just like CUDA blocks split a grid.
   int64_t num_seqs = batch_size;
   int64_t total_work = num_seqs * H;
+#if defined(MEGA_CHUNK_GDN_PACKED_A) && !defined(GDN_A5_KERNEL)
+  const bool use_packed_a = gdn_sync::CanUseChunkPackedWuv<ChunkSize>(
+      cu_seqlens, batch_size, total_tokens);
+#else
+  constexpr bool use_packed_a = false;
+#endif
 
   // ── Cube-side tile declarations ─────────────────────────────────────
   // Cube-side tiles: K in L1 (NZ format), accumulator in L0C
@@ -635,11 +641,16 @@ AICORE PTO_INLINE void kkt_kernel(
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 
         const int64_t output_offset =
-            ((bos + chunk_start + row_offset) * H + head_idx) *
-            static_cast<int64_t>(ChunkSize);
+            use_packed_a
+                ? (((global_chunk_idx * H + head_idx) *
+                        static_cast<int64_t>(ChunkSize) +
+                    row_offset) *
+                   static_cast<int64_t>(ChunkSize))
+                : (((bos + chunk_start + row_offset) * H + head_idx) *
+                   static_cast<int64_t>(ChunkSize));
         {
           GmShape2D shape(local_valid, ChunkSize);
-          GmStride2D stride(H * ChunkSize);
+          GmStride2D stride(use_packed_a ? ChunkSize : (H * ChunkSize));
           GmTensor2D<ComputeT> output_global(
               A_handle + output_offset, shape, stride);
           UbND<ComputeT, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC>
@@ -1274,13 +1285,17 @@ AICORE PTO_INLINE void kkt_kernel(
         // Each row of A corresponds to one token's attention weights for this head.
         // Stride between consecutive tokens = H * ChunkSize (BSND interleaved).
         int64_t a_gm_offset =
-            ((bos + chunk_start + row_offset) * H +
-             head_idx) *
-            static_cast<int64_t>(ChunkSize);
+            use_packed_a
+                ? (((((bos + chunk_start) / ChunkSize) * H + head_idx) *
+                        static_cast<int64_t>(ChunkSize) +
+                    row_offset) *
+                   static_cast<int64_t>(ChunkSize))
+                : (((bos + chunk_start + row_offset) * H + head_idx) *
+                   static_cast<int64_t>(ChunkSize));
 
         {
           GmShape2D _gs(local_valid, ChunkSize);
-          GmStride2D _stride(H * ChunkSize);
+          GmStride2D _stride(use_packed_a ? ChunkSize : (H * ChunkSize));
           GmTensor2D<ComputeT> _gm(A_handle + a_gm_offset, _gs, _stride);
           UbND<ComputeT, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC> _st(local_valid, ChunkSize);
           TASSIGN(_st, AUbHalfAddr);
