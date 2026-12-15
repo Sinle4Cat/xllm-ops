@@ -172,6 +172,69 @@ bool HasShape(const gert::StorageShape* storage_shape,
   return true;
 }
 
+std::string ShapeToStr(const gert::Shape& shape) {
+  std::ostringstream oss;
+  oss << "[";
+  for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+    if (i > 0) {
+      oss << ", ";
+    }
+    oss << shape.GetDim(i);
+  }
+  oss << "]";
+  return oss.str();
+}
+
+std::string ExpectedDimsToStr(std::initializer_list<int64_t> dims) {
+  std::ostringstream oss;
+  oss << "[";
+  size_t i = 0;
+  for (const int64_t d : dims) {
+    if (i++ > 0) {
+      oss << ", ";
+    }
+    if (d < 0) {
+      oss << "*";
+    } else {
+      oss << d;
+    }
+  }
+  oss << "]";
+  return oss.str();
+}
+
+std::string DtypeToStr(ge::DataType dtype) {
+  switch (dtype) {
+    case ge::DT_FLOAT: return "FLOAT32";
+    case ge::DT_FLOAT16: return "FLOAT16";
+    case ge::DT_BF16: return "BF16";
+    case ge::DT_INT32: return "INT32";
+    case ge::DT_INT64: return "INT64";
+    case ge::DT_BOOL: return "BOOL";
+    case ge::DT_UINT8: return "UINT8";
+    default: return "DataType(" + std::to_string(static_cast<int>(dtype)) + ")";
+  }
+}
+
+bool CheckInputShape(gert::TilingContext* context,
+                     const char* input_name,
+                     const gert::StorageShape* storage_shape,
+                     std::initializer_list<int64_t> expected) {
+  if (__builtin_expect(storage_shape == nullptr, 0)) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input '%s' shape is nullptr", input_name);
+    return false;
+  }
+  if (__builtin_expect(!HasShape(storage_shape, expected), 0)) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input '%s' shape mismatch: got %s, expected %s",
+              input_name,
+              ShapeToStr(storage_shape->GetOriginShape()).c_str(),
+              ExpectedDimsToStr(expected).c_str());
+    return false;
+  }
+  return true;
+}
+
 uint64_t CalcUserWorkspaceBytes(uint32_t block_dim,
                                 uint32_t matrices,
                                 uint32_t batch_size,
@@ -221,14 +284,30 @@ uint64_t CalcUserWorkspaceBytes(uint32_t block_dim,
 
 namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext* context) {
-  auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+  if (context == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] context is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  auto* platform_info = context->GetPlatformInfo();
+  if (platform_info == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] context->GetPlatformInfo() is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  auto platform = platform_ascendc::PlatformAscendC(platform_info);
   GdnArchPolicy arch_policy{};
   if (!ResolveArchPolicy(platform.GetSocVersion(), &arch_policy)) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] unsupported SocVersion=%d (supported: ASCEND910B, ASCEND910_93, ASCEND950)",
+              static_cast<int>(platform.GetSocVersion()));
     return ge::GRAPH_FAILED;
   }
   const uint32_t aic_core_count = platform.GetCoreNumAic();
   const uint32_t aiv_core_count = platform.GetCoreNumAiv();
   if (aic_core_count == 0 || aiv_core_count == 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid core count: aic=%u, aiv=%u (both must be > 0)",
+              static_cast<unsigned int>(aic_core_count),
+              static_cast<unsigned int>(aiv_core_count));
     return ge::GRAPH_FAILED;
   }
   const uint32_t block_dim = aic_core_count;
@@ -236,40 +315,95 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   // Match its flattened task IDs; the A2/A3 task count remains unchanged.
   const uint32_t vector_task_count = aiv_core_count;
   if (vector_task_count == 0) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] invalid vector_task_count=0");
     return ge::GRAPH_FAILED;
   }
 
   const auto* mixed_storage = context->GetInputShape(MIXED_QKV_INDEX);
   const auto* b_storage = context->GetInputShape(B_INDEX);
-  if (mixed_storage == nullptr || b_storage == nullptr) {
+  if (mixed_storage == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input 'mixed_qkv' (index 0) shape is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  if (b_storage == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input 'b' (index 1) shape is nullptr");
     return ge::GRAPH_FAILED;
   }
   const auto& mixed = mixed_storage->GetOriginShape();
   const auto& b = b_storage->GetOriginShape();
-  if (mixed.GetDimNum() != 2 || b.GetDimNum() != 2) {
+  if (mixed.GetDimNum() != 2) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'mixed_qkv' rank must be 2 ([tokens, conv_dim]), got %zu with shape %s",
+              mixed.GetDimNum(), ShapeToStr(mixed).c_str());
+    return ge::GRAPH_FAILED;
+  }
+  if (b.GetDimNum() != 2) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'b' rank must be 2 ([tokens, num_heads]), got %zu with shape %s",
+              b.GetDimNum(), ShapeToStr(b).c_str());
     return ge::GRAPH_FAILED;
   }
 
   const int64_t tokens64 = mixed.GetDim(0);
   const int64_t conv_dim64 = mixed.GetDim(1);
   const int64_t heads64 = b.GetDim(1);
-  if (tokens64 <= 0 || tokens64 > std::numeric_limits<uint32_t>::max() ||
-      conv_dim64 <= 0 || conv_dim64 > std::numeric_limits<uint32_t>::max() ||
-      heads64 <= 0 || heads64 > 64 || b.GetDim(0) != tokens64 ||
-      conv_dim64 % kHeadDim != 0) {
+  if (tokens64 <= 0 || tokens64 > std::numeric_limits<uint32_t>::max()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid tokens=%lld from mixed_qkv%s (must be in [1, %u])",
+              static_cast<long long>(tokens64), ShapeToStr(mixed).c_str(),
+              static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
+    return ge::GRAPH_FAILED;
+  }
+  if (conv_dim64 <= 0 || conv_dim64 > std::numeric_limits<uint32_t>::max()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid conv_dim=%lld from mixed_qkv%s (must be in [1, %u])",
+              static_cast<long long>(conv_dim64), ShapeToStr(mixed).c_str(),
+              static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
+    return ge::GRAPH_FAILED;
+  }
+  if (conv_dim64 % kHeadDim != 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] conv_dim=%lld from mixed_qkv%s must be divisible by head_dim=%llu",
+              static_cast<long long>(conv_dim64), ShapeToStr(mixed).c_str(),
+              static_cast<unsigned long long>(kHeadDim));
+    return ge::GRAPH_FAILED;
+  }
+  if (b.GetDim(0) != tokens64) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'b' dim[0]=%lld does not match mixed_qkv tokens=%lld (b=%s, mixed_qkv=%s)",
+              static_cast<long long>(b.GetDim(0)), static_cast<long long>(tokens64),
+              ShapeToStr(b).c_str(), ShapeToStr(mixed).c_str());
+    return ge::GRAPH_FAILED;
+  }
+  if (heads64 <= 0 || heads64 > 64) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid num_heads=%lld from b%s (must be in [1, 64])",
+              static_cast<long long>(heads64), ShapeToStr(b).c_str());
     return ge::GRAPH_FAILED;
   }
 
   const int64_t qk_head_axes = conv_dim64 / kHeadDim - heads64;
   if (qk_head_axes <= 0 || qk_head_axes % 2 != 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid Q/K head width: conv_dim=%lld, num_heads=%lld -> qk_head_axes=(conv_dim/128 - num_heads)=%lld (must be positive and even: 2 * num_key_heads)",
+              static_cast<long long>(conv_dim64), static_cast<long long>(heads64),
+              static_cast<long long>(qk_head_axes));
     return ge::GRAPH_FAILED;
   }
   const uint32_t tokens = static_cast<uint32_t>(tokens64);
   const uint32_t conv_dim = static_cast<uint32_t>(conv_dim64);
   const uint32_t heads = static_cast<uint32_t>(heads64);
   const uint32_t key_heads = static_cast<uint32_t>(qk_head_axes / 2);
-  if (!IsSupportedHeadCount(heads) || key_heads == 0 ||
-      heads % key_heads != 0) {
+  if (!IsSupportedHeadCount(heads)) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] unsupported num_heads=%u (supported: {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64})",
+              static_cast<unsigned int>(heads));
+    return ge::GRAPH_FAILED;
+  }
+  if (key_heads == 0 || heads % key_heads != 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid head geometry: num_heads=%u, num_key_heads=%u (require num_key_heads > 0 and num_heads %% num_key_heads == 0)",
+              static_cast<unsigned int>(heads), static_cast<unsigned int>(key_heads));
     return ge::GRAPH_FAILED;
   }
 
@@ -279,12 +413,23 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
 
   const auto* cu_seqlens_storage = context->GetInputShape(CU_SEQLENS_INDEX);
   if (cu_seqlens_storage == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input 'cu_seqlens' (index 16) shape is nullptr");
     return ge::GRAPH_FAILED;
   }
   const auto& cu_seqlens = cu_seqlens_storage->GetOriginShape();
-  if (cu_seqlens.GetDimNum() != 1 || cu_seqlens.GetDim(0) < 2 ||
+  if (cu_seqlens.GetDimNum() != 1) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'cu_seqlens' rank must be 1 ([batch_size + 1]), got %zu with shape %s",
+              cu_seqlens.GetDimNum(), ShapeToStr(cu_seqlens).c_str());
+    return ge::GRAPH_FAILED;
+  }
+  if (cu_seqlens.GetDim(0) < 2 ||
       cu_seqlens.GetDim(0) - 1 >
           static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'cu_seqlens' length=%lld invalid (must be >= 2 and batch_size <= %u)",
+              static_cast<long long>(cu_seqlens.GetDim(0)),
+              static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
     return ge::GRAPH_FAILED;
   }
   const int64_t batch_size64 = cu_seqlens.GetDim(0) - 1;
@@ -292,18 +437,58 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
 
   const auto* conv_state_storage = context->GetInputShape(CONV_STATE_INDEX);
   const auto* ssm_cache_storage = context->GetInputShape(SSM_CACHE_INDEX);
-  if (conv_state_storage == nullptr || ssm_cache_storage == nullptr) {
+  if (conv_state_storage == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input 'conv_state' (index 5) shape is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  if (ssm_cache_storage == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input 'ssm_cache' (index 12) shape is nullptr");
     return ge::GRAPH_FAILED;
   }
   const auto& conv_state = conv_state_storage->GetOriginShape();
   const auto& ssm_cache = ssm_cache_storage->GetOriginShape();
-  if (conv_state.GetDimNum() != 3 || conv_state.GetDim(0) <= 0 ||
-      conv_state.GetDim(0) > std::numeric_limits<int32_t>::max() ||
-      conv_state.GetDim(1) < 3 ||
-      conv_state.GetDim(1) > std::numeric_limits<uint32_t>::max() ||
-      conv_state.GetDim(2) != conv_dim64 || ssm_cache.GetDimNum() != 4 ||
-      ssm_cache.GetDim(0) <= 0 ||
+  if (conv_state.GetDimNum() != 3) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'conv_state' rank must be 3 ([conv_slots, conv_len, conv_dim]), got %zu with shape %s",
+              conv_state.GetDimNum(), ShapeToStr(conv_state).c_str());
+    return ge::GRAPH_FAILED;
+  }
+  if (conv_state.GetDim(0) <= 0 ||
+      conv_state.GetDim(0) > std::numeric_limits<int32_t>::max()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'conv_state' dim[0] (slots)=%lld invalid (must be in [1, %d])",
+              static_cast<long long>(conv_state.GetDim(0)),
+              std::numeric_limits<int32_t>::max());
+    return ge::GRAPH_FAILED;
+  }
+  if (conv_state.GetDim(1) < 3 ||
+      conv_state.GetDim(1) > std::numeric_limits<uint32_t>::max()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'conv_state' dim[1] (conv_len)=%lld invalid (must be in [3, %u])",
+              static_cast<long long>(conv_state.GetDim(1)),
+              static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
+    return ge::GRAPH_FAILED;
+  }
+  if (conv_state.GetDim(2) != conv_dim64) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'conv_state' dim[2]=%lld does not match conv_dim=%lld (conv_state=%s)",
+              static_cast<long long>(conv_state.GetDim(2)),
+              static_cast<long long>(conv_dim64),
+              ShapeToStr(conv_state).c_str());
+    return ge::GRAPH_FAILED;
+  }
+  if (ssm_cache.GetDimNum() != 4) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'ssm_cache' rank must be 4 ([ssm_slots, num_heads, 128, 128]), got %zu with shape %s",
+              ssm_cache.GetDimNum(), ShapeToStr(ssm_cache).c_str());
+    return ge::GRAPH_FAILED;
+  }
+  if (ssm_cache.GetDim(0) <= 0 ||
       ssm_cache.GetDim(0) > std::numeric_limits<int32_t>::max()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] input 'ssm_cache' dim[0] (slots)=%lld invalid (must be in [1, %d])",
+              static_cast<long long>(ssm_cache.GetDim(0)),
+              std::numeric_limits<int32_t>::max());
     return ge::GRAPH_FAILED;
   }
   const int64_t checkpoint_stride64 = conv_state.GetDim(1) - 2;
@@ -311,39 +496,49 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (checkpoint_stride64 <= 0 ||
       checkpoint_stride64 > std::numeric_limits<uint32_t>::max() ||
       conv_state.GetDim(1) != expected_conv_state_len) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] invalid checkpoint_stride=(conv_len - 2)=%lld (conv_len=%lld, must be in [1, %u])",
+              static_cast<long long>(checkpoint_stride64),
+              static_cast<long long>(conv_state.GetDim(1)),
+              static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
     return ge::GRAPH_FAILED;
   }
-  if (!HasShape(context->GetInputShape(A_INDEX), {tokens64, heads64}) ||
-      !HasShape(context->GetInputShape(Z_INDEX),
-                {tokens64, heads64, static_cast<int64_t>(kHeadDim)}) ||
-      !HasShape(context->GetInputShape(CONV_WEIGHT_INDEX), {4, conv_dim64}) ||
-      !HasShape(context->GetInputShape(A_LOG_INDEX), {heads64}) ||
-      !HasShape(context->GetInputShape(DT_BIAS_INDEX), {heads64}) ||
-      !HasShape(context->GetInputShape(CONV_STATE_READ_INDICES_INDEX),
-                {batch_size64}) ||
-      !HasShape(context->GetInputShape(CONV_STATE_WRITE_INDICES_INDEX),
-                {batch_size64}) ||
-      !HasShape(context->GetInputShape(SSM_STATE_READ_INDICES_INDEX),
-                {batch_size64}) ||
-      !HasShape(context->GetInputShape(SSM_STATE_WRITE_INDICES_INDEX),
-                {batch_size64}) ||
-      !HasShape(ssm_cache_storage,
-                {-1,
-                 heads64,
-                 static_cast<int64_t>(kHeadDim),
-                 static_cast<int64_t>(kHeadDim)}) ||
-      !HasShape(context->GetInputShape(MASK_LOWER_INDEX),
-                {static_cast<int64_t>(kChunkSize),
-                 static_cast<int64_t>(kChunkSize)}) ||
-      !HasShape(context->GetInputShape(MASK_FULL_INDEX),
-                {static_cast<int64_t>(kChunkSize),
-                 static_cast<int64_t>(kChunkSize)}) ||
-      !HasShape(context->GetInputShape(MINUS_IDENTITY_INDEX),
-                {static_cast<int64_t>(kChunkSize),
-                 static_cast<int64_t>(kChunkSize)}) ||
-      !HasShape(cu_seqlens_storage, {batch_size64 + 1}) ||
-      !HasShape(context->GetInputShape(NORM_WEIGHT_INDEX),
-                {static_cast<int64_t>(kHeadDim)})) {
+  if (!CheckInputShape(context, "a", context->GetInputShape(A_INDEX), {tokens64, heads64}) ||
+      !CheckInputShape(context, "z", context->GetInputShape(Z_INDEX),
+                       {tokens64, heads64, static_cast<int64_t>(kHeadDim)}) ||
+      !CheckInputShape(context, "conv_weight", context->GetInputShape(CONV_WEIGHT_INDEX),
+                       {4, conv_dim64}) ||
+      !CheckInputShape(context, "a_log", context->GetInputShape(A_LOG_INDEX), {heads64}) ||
+      !CheckInputShape(context, "dt_bias", context->GetInputShape(DT_BIAS_INDEX), {heads64}) ||
+      !CheckInputShape(context, "conv_state_read_indices",
+                       context->GetInputShape(CONV_STATE_READ_INDICES_INDEX),
+                       {batch_size64}) ||
+      !CheckInputShape(context, "conv_state_write_indices",
+                       context->GetInputShape(CONV_STATE_WRITE_INDICES_INDEX),
+                       {batch_size64}) ||
+      !CheckInputShape(context, "ssm_state_read_indices",
+                       context->GetInputShape(SSM_STATE_READ_INDICES_INDEX),
+                       {batch_size64}) ||
+      !CheckInputShape(context, "ssm_state_write_indices",
+                       context->GetInputShape(SSM_STATE_WRITE_INDICES_INDEX),
+                       {batch_size64}) ||
+      !CheckInputShape(context, "ssm_cache", ssm_cache_storage,
+                       {-1,
+                        heads64,
+                        static_cast<int64_t>(kHeadDim),
+                        static_cast<int64_t>(kHeadDim)}) ||
+      !CheckInputShape(context, "mask_lower", context->GetInputShape(MASK_LOWER_INDEX),
+                       {static_cast<int64_t>(kChunkSize),
+                        static_cast<int64_t>(kChunkSize)}) ||
+      !CheckInputShape(context, "mask_full", context->GetInputShape(MASK_FULL_INDEX),
+                       {static_cast<int64_t>(kChunkSize),
+                        static_cast<int64_t>(kChunkSize)}) ||
+      !CheckInputShape(context, "minus_identity", context->GetInputShape(MINUS_IDENTITY_INDEX),
+                       {static_cast<int64_t>(kChunkSize),
+                        static_cast<int64_t>(kChunkSize)}) ||
+      !CheckInputShape(context, "cu_seqlens", cu_seqlens_storage, {batch_size64 + 1}) ||
+      !CheckInputShape(context, "norm_weight", context->GetInputShape(NORM_WEIGHT_INDEX),
+                       {static_cast<int64_t>(kHeadDim)})) {
     return ge::GRAPH_FAILED;
   }
 
@@ -357,12 +552,22 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   const uint32_t token_block_count = CeilDiv(tokens, token_block_size);
   uint64_t ffts_addr = 0;
   const auto* attrs = context->GetAttrs();
-  if (attrs == nullptr || attrs->GetAttrPointer<int64_t>(0) == nullptr ||
-      attrs->GetAttrPointer<int64_t>(1) == nullptr) {
+  if (attrs == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] context->GetAttrs() is nullptr");
     return ge::GRAPH_FAILED;
   }
-  ffts_addr = static_cast<uint64_t>(*attrs->GetAttrPointer<int64_t>(0));
-  const int64_t num_matrices64 = *attrs->GetAttrPointer<int64_t>(1);
+  const int64_t* ffts_addr_ptr = attrs->GetAttrPointer<int64_t>(0);
+  if (ffts_addr_ptr == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] required attr[0] 'ffts_addr' is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  const int64_t* num_matrices_ptr = attrs->GetAttrPointer<int64_t>(1);
+  if (num_matrices_ptr == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] required attr[1] 'num_matrices' is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  ffts_addr = static_cast<uint64_t>(*ffts_addr_ptr);
+  const int64_t num_matrices64 = *num_matrices_ptr;
   const uint64_t max_non_empty_seqs =
       std::min<uint64_t>(static_cast<uint64_t>(batch_size),
                          static_cast<uint64_t>(tokens));
@@ -371,12 +576,41 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
       (static_cast<uint64_t>(tokens) - max_non_empty_seqs) / kChunkSize;
   if (num_matrices64 <= 0 ||
       num_matrices64 >
-          static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
-      num_matrices64 % heads64 != 0 ||
-      static_cast<uint64_t>(num_matrices64) >
-          max_chunks * static_cast<uint64_t>(heads64) ||
-      static_cast<uint64_t>(tokens) * static_cast<uint64_t>(heads) * kChunkSize >
-          std::numeric_limits<uint32_t>::max()) {
+          static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] attr 'num_matrices'=%lld out of range [1, %u]",
+              static_cast<long long>(num_matrices64),
+              static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
+    return ge::GRAPH_FAILED;
+  }
+  if (num_matrices64 % heads64 != 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] attr 'num_matrices'=%lld must be divisible by num_heads=%lld",
+              static_cast<long long>(num_matrices64),
+              static_cast<long long>(heads64));
+    return ge::GRAPH_FAILED;
+  }
+  if (static_cast<uint64_t>(num_matrices64) >
+      max_chunks * static_cast<uint64_t>(heads64)) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] attr 'num_matrices'=%lld exceeds max_chunks(%llu) * num_heads(%lld) = %llu (batch_size=%u, tokens=%u, chunk_size=%llu)",
+              static_cast<long long>(num_matrices64),
+              static_cast<unsigned long long>(max_chunks),
+              static_cast<long long>(heads64),
+              static_cast<unsigned long long>(max_chunks * static_cast<uint64_t>(heads64)),
+              static_cast<unsigned int>(batch_size),
+              static_cast<unsigned int>(tokens),
+              static_cast<unsigned long long>(kChunkSize));
+    return ge::GRAPH_FAILED;
+  }
+  if (static_cast<uint64_t>(tokens) * static_cast<uint64_t>(heads) * kChunkSize >
+      std::numeric_limits<uint32_t>::max()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] tokens(%u) * num_heads(%u) * chunk_size(%llu) = %llu exceeds uint32_max",
+              static_cast<unsigned int>(tokens),
+              static_cast<unsigned int>(heads),
+              static_cast<unsigned long long>(kChunkSize),
+              static_cast<unsigned long long>(static_cast<uint64_t>(tokens) * static_cast<uint64_t>(heads) * kChunkSize));
     return ge::GRAPH_FAILED;
   }
   const uint32_t num_matrices = static_cast<uint32_t>(num_matrices64);
@@ -407,11 +641,16 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   const auto* ssm_cache_desc = context->GetInputDesc(SSM_CACHE_INDEX);
   const auto* ssm_cache_out_desc = context->GetOutputDesc(2);
   if (ssm_cache_desc == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] input 'ssm_cache' (index 12) desc is nullptr");
     return ge::GRAPH_FAILED;
   }
   const ge::DataType ssm_cache_dtype = ssm_cache_desc->GetDataType();
   if (ssm_cache_out_desc != nullptr &&
       ssm_cache_out_desc->GetDataType() != ssm_cache_dtype) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] output 'ssm_cache_out' dtype=%s does not match input 'ssm_cache' dtype=%s",
+              DtypeToStr(ssm_cache_out_desc->GetDataType()).c_str(),
+              DtypeToStr(ssm_cache_dtype).c_str());
     return ge::GRAPH_FAILED;
   }
   uint64_t state_tiling_key = 100;
@@ -422,19 +661,35 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   } else if (ssm_cache_dtype == ge::DT_BF16) {
     state_tiling_key = 102;
   } else {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] unsupported 'ssm_cache' dtype=%s (supported: FLOAT32, FLOAT16, BF16)",
+              DtypeToStr(ssm_cache_dtype).c_str());
     return ge::GRAPH_FAILED;
   }
   context->SetTilingKey(state_tiling_key);
   context->SetBlockDim(block_dim);
   if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] SetScheduleMode(1) failed");
     return ge::GRAPH_FAILED;
   }
-  tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
-                      context->GetRawTilingData()->GetCapacity());
-  context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+  auto* raw_tiling = context->GetRawTilingData();
+  if (raw_tiling == nullptr || raw_tiling->GetData() == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] context->GetRawTilingData() or its buffer is nullptr");
+    return ge::GRAPH_FAILED;
+  }
+  if (raw_tiling->GetCapacity() < tiling.GetDataSize()) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp][A5] raw tiling buffer capacity=%llu < required size=%llu",
+              static_cast<unsigned long long>(raw_tiling->GetCapacity()),
+              static_cast<unsigned long long>(tiling.GetDataSize()));
+    return ge::GRAPH_FAILED;
+  }
+  tiling.SaveToBuffer(raw_tiling->GetData(), raw_tiling->GetCapacity());
+  raw_tiling->SetDataSize(tiling.GetDataSize());
 
   size_t* workspace_sizes = context->GetWorkspaceSizes(1);
   if (workspace_sizes == nullptr) {
+    OPS_LOG_E(context, "[MegaGdnPrefillOp][A5] context->GetWorkspaceSizes(1) returned nullptr");
     return ge::GRAPH_FAILED;
   }
   const uint64_t user_workspace_bytes =
