@@ -696,6 +696,37 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     return ge::GRAPH_SUCCESS;
   }
 
+  if (attrs_early != nullptr) {
+    const auto* conv_stride_np = attrs_early->GetAttrPointer<int64_t>(kConvSlotStrideAttr);
+    if (conv_stride_np != nullptr && *conv_stride_np != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode] non-zero attr 'convSlotStride'=%lld is only supported when pagedSsmMode=true (got pagedSsmMode=false)",
+                static_cast<long long>(*conv_stride_np));
+      return ge::GRAPH_FAILED;
+    }
+    const auto* ssm_stride_np = attrs_early->GetAttrPointer<int64_t>(kSsmSlotStrideAttr);
+    if (ssm_stride_np != nullptr && *ssm_stride_np != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode] non-zero attr 'ssmSlotStride'=%lld is only supported when pagedSsmMode=true (got pagedSsmMode=false)",
+                static_cast<long long>(*ssm_stride_np));
+      return ge::GRAPH_FAILED;
+    }
+    const auto* query_cap_np = attrs_early->GetAttrPointer<int64_t>(kQueryCapAttr);
+    if (query_cap_np != nullptr && *query_cap_np != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode] non-zero attr 'queryCap'=%lld is only supported when pagedSsmMode=true (got pagedSsmMode=false)",
+                static_cast<long long>(*query_cap_np));
+      return ge::GRAPH_FAILED;
+    }
+    const auto* state_slots_np = attrs_early->GetAttrPointer<int64_t>(kStateSlotsAttr);
+    if (state_slots_np != nullptr && *state_slots_np != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode] non-zero attr 'stateSlots'=%lld is only supported when pagedSsmMode=true (got pagedSsmMode=false)",
+                static_cast<long long>(*state_slots_np));
+      return ge::GRAPH_FAILED;
+    }
+  }
+
   ShapeInfo info;
   if (GetShapeInfo(context, info) != ge::GRAPH_SUCCESS) {
     return ge::GRAPH_FAILED;

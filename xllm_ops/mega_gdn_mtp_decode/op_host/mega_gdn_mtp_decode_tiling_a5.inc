@@ -377,6 +377,34 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
       OPS_LOG_E(context, "[MegaGdnMtpDecode][A5] pagedSsmMode=true is not supported on Ascend950");
       return ge::GRAPH_FAILED;
     }
+    const auto* conv_stride_ptr = early_attrs->GetAttrPointer<int64_t>(1);
+    if (conv_stride_ptr != nullptr && *conv_stride_ptr != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode][A5] non-zero attr 'convSlotStride'=%lld is not supported on Ascend950 (paged/strided state is only supported on Ascend910B/910_93 with pagedSsmMode=true)",
+                static_cast<long long>(*conv_stride_ptr));
+      return ge::GRAPH_FAILED;
+    }
+    const auto* ssm_stride_ptr = early_attrs->GetAttrPointer<int64_t>(2);
+    if (ssm_stride_ptr != nullptr && *ssm_stride_ptr != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode][A5] non-zero attr 'ssmSlotStride'=%lld is not supported on Ascend950 (paged/strided state is only supported on Ascend910B/910_93 with pagedSsmMode=true)",
+                static_cast<long long>(*ssm_stride_ptr));
+      return ge::GRAPH_FAILED;
+    }
+    const auto* query_cap_ptr = early_attrs->GetAttrPointer<int64_t>(5);
+    if (query_cap_ptr != nullptr && *query_cap_ptr != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode][A5] non-zero attr 'queryCap'=%lld is not supported on Ascend950 (paged/strided state is only supported on Ascend910B/910_93 with pagedSsmMode=true)",
+                static_cast<long long>(*query_cap_ptr));
+      return ge::GRAPH_FAILED;
+    }
+    const auto* state_slots_ptr = early_attrs->GetAttrPointer<int64_t>(6);
+    if (state_slots_ptr != nullptr && *state_slots_ptr != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnMtpDecode][A5] non-zero attr 'stateSlots'=%lld is not supported on Ascend950 (paged/strided state is only supported on Ascend910B/910_93 with pagedSsmMode=true)",
+                static_cast<long long>(*state_slots_ptr));
+      return ge::GRAPH_FAILED;
+    }
   }
   ShapeInfo info;
   if (GetShapeInfo(context, info) != ge::GRAPH_SUCCESS) {

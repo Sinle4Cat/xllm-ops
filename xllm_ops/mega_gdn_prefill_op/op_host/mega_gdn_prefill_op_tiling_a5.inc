@@ -435,6 +435,24 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   const int64_t batch_size64 = cu_seqlens.GetDim(0) - 1;
   const uint32_t batch_size = static_cast<uint32_t>(batch_size64);
 
+  const auto* early_attrs = context->GetAttrs();
+  if (early_attrs != nullptr) {
+    const int64_t* conv_stride_ptr = early_attrs->GetAttrPointer<int64_t>(2);
+    if (conv_stride_ptr != nullptr && *conv_stride_ptr != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnPrefillOp][A5] non-zero attr 'conv_slot_stride'=%lld is not supported on Ascend950 (paged/strided bank is only supported on Ascend910B/910_93)",
+                static_cast<long long>(*conv_stride_ptr));
+      return ge::GRAPH_FAILED;
+    }
+    const int64_t* ssm_stride_ptr = early_attrs->GetAttrPointer<int64_t>(3);
+    if (ssm_stride_ptr != nullptr && *ssm_stride_ptr != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnPrefillOp][A5] non-zero attr 'ssm_slot_stride'=%lld is not supported on Ascend950 (paged/strided bank is only supported on Ascend910B/910_93)",
+                static_cast<long long>(*ssm_stride_ptr));
+      return ge::GRAPH_FAILED;
+    }
+  }
+
   const auto* conv_state_storage = context->GetInputShape(CONV_STATE_INDEX);
   const auto* ssm_cache_storage = context->GetInputShape(SSM_CACHE_INDEX);
   if (conv_state_storage == nullptr) {

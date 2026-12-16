@@ -465,6 +465,18 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   const int64_t conv_len_attr         = ReadOptAttr<int64_t>(attrs_pre, 5, 0);
   const int64_t ssm_slots_attr        = ReadOptAttr<int64_t>(attrs_pre, 6, 0);
   const bool global_null_attr         = ReadOptAttr<bool>(attrs_pre, 7, false);
+  if (conv_slot_stride_attr < 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp] attr 'conv_slot_stride'=%lld must be >= 0",
+              static_cast<long long>(conv_slot_stride_attr));
+    return ge::GRAPH_FAILED;
+  }
+  if (ssm_slot_stride_attr < 0) {
+    OPS_LOG_E(context,
+              "[MegaGdnPrefillOp] attr 'ssm_slot_stride'=%lld must be >= 0",
+              static_cast<long long>(ssm_slot_stride_attr));
+    return ge::GRAPH_FAILED;
+  }
   const bool paged_bank = (conv_slot_stride_attr > 0 || ssm_slot_stride_attr > 0);
   const auto& conv_state = conv_state_storage->GetOriginShape();
   const auto& ssm_cache = ssm_cache_storage->GetOriginShape();
@@ -489,22 +501,28 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
                 ShapeToStr(ssm_cache).c_str());
       return ge::GRAPH_FAILED;
     }
-    if (conv_slots64 <= 0) {
+    if (conv_slots64 <= 0 ||
+        conv_slots64 > std::numeric_limits<int32_t>::max()) {
       OPS_LOG_E(context,
-                "[MegaGdnPrefillOp][paged] attr 'conv_state_slots'=%lld must be > 0",
-                static_cast<long long>(conv_slots64));
+                "[MegaGdnPrefillOp][paged] attr 'conv_state_slots'=%lld invalid (must be in [1, %d])",
+                static_cast<long long>(conv_slots64),
+                std::numeric_limits<int32_t>::max());
       return ge::GRAPH_FAILED;
     }
-    if (conv_len64 < 3) {
+    if (conv_len64 < 3 ||
+        conv_len64 > std::numeric_limits<uint32_t>::max()) {
       OPS_LOG_E(context,
-                "[MegaGdnPrefillOp][paged] attr 'conv_state_len'=%lld must be >= 3",
-                static_cast<long long>(conv_len64));
+                "[MegaGdnPrefillOp][paged] attr 'conv_state_len'=%lld invalid (must be in [3, %u])",
+                static_cast<long long>(conv_len64),
+                static_cast<unsigned int>(std::numeric_limits<uint32_t>::max()));
       return ge::GRAPH_FAILED;
     }
-    if (ssm_slots64 <= 0) {
+    if (ssm_slots64 <= 0 ||
+        ssm_slots64 > std::numeric_limits<int32_t>::max()) {
       OPS_LOG_E(context,
-                "[MegaGdnPrefillOp][paged] attr 'ssm_state_slots'=%lld must be > 0",
-                static_cast<long long>(ssm_slots64));
+                "[MegaGdnPrefillOp][paged] attr 'ssm_state_slots'=%lld invalid (must be in [1, %d])",
+                static_cast<long long>(ssm_slots64),
+                std::numeric_limits<int32_t>::max());
       return ge::GRAPH_FAILED;
     }
     int64_t conv_slot_width = 0;
@@ -521,6 +539,12 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
                 static_cast<long long>(conv_len64),
                 static_cast<long long>(conv_dim64),
                 static_cast<long long>(conv_slot_width));
+      return ge::GRAPH_FAILED;
+    }
+    if (conv_slot_stride_attr % 16 != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnPrefillOp][paged] attr 'conv_slot_stride'=%lld elems (2B/elem) is not 32B-aligned (must be a multiple of 16 BF16 elements)",
+                static_cast<long long>(conv_slot_stride_attr));
       return ge::GRAPH_FAILED;
     }
     const int64_t ssm_slot_width = heads64 * static_cast<int64_t>(kHeadDim * kHeadDim);
@@ -789,17 +813,33 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
     return ge::GRAPH_FAILED;
   }
   uint64_t state_tiling_key = 100;
+  int64_t ssm_elem_bytes = 4;
   if (ssm_cache_dtype == ge::DT_FLOAT) {
     state_tiling_key = 100;
+    ssm_elem_bytes = 4;
   } else if (ssm_cache_dtype == ge::DT_FLOAT16) {
     state_tiling_key = 101;
+    ssm_elem_bytes = 2;
   } else if (ssm_cache_dtype == ge::DT_BF16) {
     state_tiling_key = 102;
+    ssm_elem_bytes = 2;
   } else {
     OPS_LOG_E(context,
               "[MegaGdnPrefillOp] unsupported 'ssm_cache' dtype=%s (supported: FLOAT32, FLOAT16, BF16)",
               DtypeToStr(ssm_cache_dtype).c_str());
     return ge::GRAPH_FAILED;
+  }
+  if (paged_bank) {
+    const int64_t ssm_align_elems = 32 / ssm_elem_bytes;
+    if (ssm_slot_stride_attr % ssm_align_elems != 0) {
+      OPS_LOG_E(context,
+                "[MegaGdnPrefillOp][paged] attr 'ssm_slot_stride'=%lld elems (%lldB/elem for dtype=%s) is not 32B-aligned (must be a multiple of %lld elements)",
+                static_cast<long long>(ssm_slot_stride_attr),
+                static_cast<long long>(ssm_elem_bytes),
+                DtypeToStr(ssm_cache_dtype).c_str(),
+                static_cast<long long>(ssm_align_elems));
+      return ge::GRAPH_FAILED;
+    }
   }
   context->SetTilingKey(state_tiling_key);
   context->SetBlockDim(block_dim);

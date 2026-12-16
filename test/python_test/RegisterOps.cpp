@@ -2206,6 +2206,38 @@ at::Tensor lightning_indexer_quant_metadata_impl_npu(
   return meta_t;
 }
 
+static void check_gdn_contiguous_state(const char* op_name,
+                                       const char* param_name,
+                                       const at::Tensor& tensor) {
+  TORCH_CHECK(tensor.is_contiguous(),
+              op_name,
+              ": ",
+              param_name,
+              " must be contiguous (got sizes=",
+              tensor.sizes(),
+              ", strides=",
+              tensor.strides(),
+              ", storage_offset=",
+              tensor.storage_offset(),
+              ")");
+}
+
+static void check_gdn_paged_flat_bank(const char* op_name,
+                                      const char* param_name,
+                                      const at::Tensor& tensor) {
+  TORCH_CHECK(tensor.dim() == 1 && tensor.is_contiguous(),
+              op_name,
+              "[paged]: ",
+              param_name,
+              " must be a contiguous 1D flat bank (got sizes=",
+              tensor.sizes(),
+              ", strides=",
+              tensor.strides(),
+              ", storage_offset=",
+              tensor.storage_offset(),
+              "); flatten strided 3D/4D state bank via as_strided before calling");
+}
+
 std::tuple<at::Tensor, at::Tensor&, at::Tensor&, at::Tensor>
 mega_gdn_decode(
     const at::Tensor& qkv,
@@ -2221,10 +2253,8 @@ mega_gdn_decode(
     const at::Tensor& write_state_indices,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
-  TORCH_CHECK(conv_state.is_contiguous(),
-              "mega_gdn_decode: conv_state must be contiguous");
-  TORCH_CHECK(ssm_state.is_contiguous(),
-              "mega_gdn_decode: ssm_state must be contiguous");
+  check_gdn_contiguous_state("mega_gdn_decode", "conv_state", conv_state);
+  check_gdn_contiguous_state("mega_gdn_decode", "ssm_state", ssm_state);
   at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
   at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnDecode,
@@ -2271,13 +2301,24 @@ mega_gdn_mtp_decode(
     bool paged_ssm_mode = false,
     int64_t query_cap = 0,
     int64_t state_slots = 0) {
-  const bool explicit_strided =
-      paged_ssm_mode || conv_slot_stride > 0 || ssm_slot_stride > 0;
-  if (!explicit_strided) {
-    TORCH_CHECK(conv_state.is_contiguous(),
-                "mega_gdn_mtp_decode: conv_state must be contiguous");
-    TORCH_CHECK(ssm_state.is_contiguous(),
-                "mega_gdn_mtp_decode: ssm_state must be contiguous");
+  if (paged_ssm_mode) {
+    check_gdn_paged_flat_bank("mega_gdn_mtp_decode", "conv_state", conv_state);
+    check_gdn_paged_flat_bank("mega_gdn_mtp_decode", "ssm_state", ssm_state);
+  } else {
+    TORCH_CHECK(conv_slot_stride == 0 && ssm_slot_stride == 0 &&
+                    query_cap == 0 && state_slots == 0,
+                "mega_gdn_mtp_decode: non-zero paged/strided attrs "
+                "(conv_slot_stride=",
+                conv_slot_stride,
+                ", ssm_slot_stride=",
+                ssm_slot_stride,
+                ", query_cap=",
+                query_cap,
+                ", state_slots=",
+                state_slots,
+                ") are only supported when paged_ssm_mode=true");
+    check_gdn_contiguous_state("mega_gdn_mtp_decode", "conv_state", conv_state);
+    check_gdn_contiguous_state("mega_gdn_mtp_decode", "ssm_state", ssm_state);
   }
   at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
   at::Tensor out = at::empty(z.sizes(), z.options());
@@ -2362,15 +2403,24 @@ at::Tensor mega_gdn_prefill_op(
                 "rtGetC2cCtrlAddr returned an empty region");
   }
   TORCH_CHECK(num_matrices > 0, "num_matrices must be positive");
+  TORCH_CHECK(conv_slot_stride >= 0,
+              "mega_gdn_prefill_op: conv_slot_stride=",
+              conv_slot_stride,
+              " must be >= 0");
+  TORCH_CHECK(ssm_slot_stride >= 0,
+              "mega_gdn_prefill_op: ssm_slot_stride=",
+              ssm_slot_stride,
+              " must be >= 0");
   int64_t ffts_addr_arg = static_cast<int64_t>(ffts_addr);
 
   at::Tensor out = at::empty(z.sizes(), z.options());
   const bool explicit_strided = conv_slot_stride > 0 || ssm_slot_stride > 0;
-  if (!explicit_strided) {
-    TORCH_CHECK(conv_state.is_contiguous(),
-                "mega_gdn_prefill_op: conv_state must be contiguous");
-    TORCH_CHECK(ssm_cache.is_contiguous(),
-                "mega_gdn_prefill_op: ssm_cache must be contiguous");
+  if (explicit_strided) {
+    check_gdn_paged_flat_bank("mega_gdn_prefill_op", "conv_state", conv_state);
+    check_gdn_paged_flat_bank("mega_gdn_prefill_op", "ssm_cache", ssm_cache);
+  } else {
+    check_gdn_contiguous_state("mega_gdn_prefill_op", "conv_state", conv_state);
+    check_gdn_contiguous_state("mega_gdn_prefill_op", "ssm_cache", ssm_cache);
   }
   EXEC_NPU_CMD(aclnnMegaGdnPrefillOp,
                mixed_qkv,

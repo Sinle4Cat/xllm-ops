@@ -34,9 +34,9 @@ public:
         this->Input("cu_seqlens").ParamType(REQUIRED).DataType(int32).Format(nd).AutoContiguous();
         this->Input("norm_weight").ParamType(REQUIRED).DataType(bf16).Format(nd).AutoContiguous();
 
-        this->Output("norm_output").ParamType(REQUIRED).DataType(bf16).Format(nd);
-        this->Output("conv_state_out").ParamType(REQUIRED).DataType(bf16).Format(nd);
-        this->Output("ssm_cache_out").ParamType(REQUIRED).DataType(state).Format(nd);
+        this->Output("norm_output").ParamType(REQUIRED).DataType(bf16).Format(nd).AutoContiguous();
+        this->Output("conv_state_out").ParamType(REQUIRED).DataType(bf16).Format(nd).AutoContiguous();
+        this->Output("ssm_cache_out").ParamType(REQUIRED).DataType(state).Format(nd).AutoContiguous();
         this->Attr("ffts_addr").AttrType(REQUIRED).Int();
         this->Attr("num_matrices").AttrType(REQUIRED).Int();
         this->Attr("conv_slot_stride").AttrType(OPTIONAL).Int(0);

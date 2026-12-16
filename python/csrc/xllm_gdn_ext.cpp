@@ -106,23 +106,37 @@ struct AclCtx {
     }
   }
 
-  const aclTensor *wrap(const Tensor &v, const at::Device &dev) {
-    TORCH_CHECK(v.defined() && v.device() == dev && v.is_contiguous(),
-                "Expected contiguous NPU tensor on matching device");
+  const aclTensor *wrap(const Tensor &v, const at::Device &dev, const char *name) {
+    TORCH_CHECK(v.defined(), "xllm_gdn_ext: tensor '", name, "' is undefined");
+    TORCH_CHECK(v.device() == dev,
+                "xllm_gdn_ext: tensor '", name, "' device mismatch: got ",
+                v.device(), ", expected ", dev);
+    TORCH_CHECK(v.is_contiguous(),
+                "xllm_gdn_ext: tensor '", name,
+                "' must be contiguous (got sizes=", v.sizes(),
+                ", strides=", v.strides(),
+                ", storage_offset=", v.storage_offset(), ")");
     const int64_t elem_sz = v.element_size();
     const int64_t stor_bytes = static_cast<int64_t>(v.storage().nbytes());
-    TORCH_CHECK(elem_sz > 0 && stor_bytes >= 0 && (stor_bytes % elem_sz) == 0);
+    TORCH_CHECK(elem_sz > 0 && stor_bytes >= 0 && (stor_bytes % elem_sz) == 0,
+                "xllm_gdn_ext: tensor '", name,
+                "' has invalid storage metadata (elem_size=", elem_sz,
+                ", storage_nbytes=", stor_bytes, ")");
     const int64_t stor_elems = stor_bytes / elem_sz;
     TORCH_CHECK(v.storage_offset() >= 0 && v.storage_offset() <= stor_elems &&
                     v.numel() <= stor_elems - v.storage_offset(),
-                "Tensor view exceeds backing storage");
+                "xllm_gdn_ext: tensor '", name,
+                "' view exceeds backing storage (sizes=", v.sizes(),
+                ", storage_offset=", v.storage_offset(),
+                ", numel=", v.numel(),
+                ", storage_elems=", stor_elems, ")");
     aclTensor *t = g_rt->create_tensor(
         v.sizes().data(), static_cast<uint64_t>(v.dim()),
         to_acl_dtype(v.scalar_type()),
         v.strides().data(), v.storage_offset(),
         ACL_FORMAT_ND, &stor_elems, 1,
         const_cast<void *>(v.storage().data()));
-    TORCH_CHECK(t != nullptr, "aclCreateTensor failed");
+    TORCH_CHECK(t != nullptr, "xllm_gdn_ext: aclCreateTensor failed for '", name, "'");
     desc.push_back(t);
     keepalive.push_back(v);
     return t;
@@ -135,16 +149,57 @@ struct AclCtx {
   }
 };
 
-static Tensor flat_bank_view(const Tensor &bank, int64_t slots,
+static bool is_inner_slot_contiguous(const Tensor &bank) {
+  int64_t expected_stride = 1;
+  for (int64_t d = bank.dim() - 1; d >= 1; --d) {
+    const int64_t sz = bank.size(d);
+    if (sz > 1 && bank.stride(d) != expected_stride) {
+      return false;
+    }
+    if (sz > 0) {
+      expected_stride *= sz;
+    }
+  }
+  return true;
+}
+
+static Tensor flat_bank_view(const Tensor &bank, const at::Device &dev,
+                             const char *name, int64_t slots,
                              int64_t slot_stride, int64_t slot_width) {
-  TORCH_CHECK(slots > 0 && slot_stride >= slot_width,
-              "Invalid bank geometry: slots=", slots,
-              " stride=", slot_stride, " width=", slot_width);
-  const int64_t span = (slots - 1) * slot_stride + slot_width;
+  TORCH_CHECK(bank.defined(), "xllm_gdn_ext: bank '", name, "' is undefined");
+  TORCH_CHECK(bank.device() == dev,
+              "xllm_gdn_ext: bank '", name, "' device mismatch: got ",
+              bank.device(), ", expected ", dev);
+  TORCH_CHECK(is_inner_slot_contiguous(bank),
+              "xllm_gdn_ext: bank '", name,
+              "' must be contiguous within each slot (dim 1..end), got sizes=",
+              bank.sizes(), ", strides=", bank.strides(),
+              ", storage_offset=", bank.storage_offset());
+  TORCH_CHECK(slots > 0 && slot_width > 0 && slot_stride >= slot_width,
+              "xllm_gdn_ext: invalid bank '", name, "' geometry: slots=", slots,
+              ", stride=", slot_stride, ", slot_width=", slot_width,
+              " (sizes=", bank.sizes(), ", strides=", bank.strides(), ")");
+  int64_t slots_span = 0;
+  int64_t span = 0;
+  TORCH_CHECK(!__builtin_mul_overflow(slots - 1, slot_stride, &slots_span) &&
+                  !__builtin_add_overflow(slots_span, slot_width, &span),
+              "xllm_gdn_ext: bank '", name,
+              "' flat span overflows int64 (slots=", slots,
+              ", stride=", slot_stride, ", slot_width=", slot_width, ")");
   const int64_t elem_sz = bank.element_size();
-  TORCH_CHECK((bank.storage_offset() + span) * elem_sz <=
-                  static_cast<int64_t>(bank.storage().nbytes()),
-              "Flat bank span exceeds backing storage");
+  const int64_t stor_bytes = static_cast<int64_t>(bank.storage().nbytes());
+  TORCH_CHECK(elem_sz > 0 && stor_bytes >= 0 && (stor_bytes % elem_sz) == 0,
+              "xllm_gdn_ext: bank '", name,
+              "' has invalid storage metadata (elem_size=", elem_sz,
+              ", storage_nbytes=", stor_bytes, ")");
+  const int64_t stor_elems = stor_bytes / elem_sz;
+  TORCH_CHECK(bank.storage_offset() >= 0 && bank.storage_offset() <= stor_elems &&
+                  span <= stor_elems - bank.storage_offset(),
+              "xllm_gdn_ext: bank '", name,
+              "' flat span exceeds backing storage (storage_offset=",
+              bank.storage_offset(), ", required_span=", span,
+              ", storage_elems=", stor_elems,
+              ", sizes=", bank.sizes(), ", strides=", bank.strides(), ")");
   // as_strided preserves bank.storage_offset() with zero allocation/copy!
   return bank.as_strided({span}, {1});
 }
@@ -174,12 +229,22 @@ static void mega_gdn_paged_decode(
     Tensor &workspace_buf,
     bool global_null) {
   TORCH_CHECK(g_rt != nullptr, "xllm_gdn_ext not initialized");
-  TORCH_CHECK(conv_state.dim() == 3 && ssm_state.dim() == 4,
-              "Expected 3D conv_state and 4D ssm_state");
+  TORCH_CHECK(conv_state.dim() == 3,
+              "xllm_gdn_ext: mega_gdn_paged_decode expected 3D conv_state, got dim=",
+              conv_state.dim(), " sizes=", conv_state.sizes());
+  TORCH_CHECK(ssm_state.dim() == 4,
+              "xllm_gdn_ext: mega_gdn_paged_decode expected 4D ssm_state, got dim=",
+              ssm_state.dim(), " sizes=", ssm_state.sizes());
+  TORCH_CHECK(pages.dim() == 2,
+              "xllm_gdn_ext: mega_gdn_paged_decode expected 2D pages, got dim=",
+              pages.dim(), " sizes=", pages.sizes());
   const auto dev = qkv.device();
   c10_npu::NPUGuard guard(dev);
 
   const int64_t slots = conv_state.size(0);
+  TORCH_CHECK(ssm_state.size(0) >= slots,
+              "xllm_gdn_ext: mega_gdn_paged_decode ssm_state slots=",
+              ssm_state.size(0), " < conv_state slots=", slots);
   const int64_t conv_len = conv_state.size(1);
   const int64_t conv_dim = conv_state.size(2);
   const int64_t nv = ssm_state.size(1);
@@ -187,25 +252,25 @@ static void mega_gdn_paged_decode(
   const int64_t ssm_stride = ssm_state.stride(0);
   const int64_t q_cap = pages.size(1);
 
-  Tensor conv_flat = flat_bank_view(conv_state, slots, conv_stride, conv_len * conv_dim);
-  Tensor ssm_flat = flat_bank_view(ssm_state, slots, ssm_stride, nv * 128 * 128);
+  Tensor conv_flat = flat_bank_view(conv_state, dev, "conv_state", slots, conv_stride, conv_len * conv_dim);
+  Tensor ssm_flat = flat_bank_view(ssm_state, dev, "ssm_state", slots, ssm_stride, nv * 128 * 128);
 
   AclCtx ctx;
-  const aclTensor *d_qkv = ctx.wrap(qkv, dev);
-  const aclTensor *d_z = ctx.wrap(z, dev);
-  const aclTensor *d_b = ctx.wrap(b, dev);
-  const aclTensor *d_a = ctx.wrap(a, dev);
-  const aclTensor *d_cw = ctx.wrap(conv_weight, dev);
-  const aclTensor *d_cs = ctx.wrap(conv_flat, dev);
-  const aclTensor *d_al = ctx.wrap(a_log, dev);
-  const aclTensor *d_dt = ctx.wrap(dt_bias, dev);
-  const aclTensor *d_ss = ctx.wrap(ssm_flat, dev);
-  const aclTensor *d_pg = ctx.wrap(pages, dev);
-  const aclTensor *d_st = ctx.wrap(starts, dev);
-  const aclTensor *d_ac = ctx.wrap(num_accepted_tokens, dev);
-  const aclTensor *d_nw = ctx.wrap(norm_weight, dev);
-  const aclTensor *d_co = ctx.wrap(conv_out_scratch, dev);
-  const aclTensor *d_out = ctx.wrap(out, dev);
+  const aclTensor *d_qkv = ctx.wrap(qkv, dev, "qkv");
+  const aclTensor *d_z = ctx.wrap(z, dev, "z");
+  const aclTensor *d_b = ctx.wrap(b, dev, "b");
+  const aclTensor *d_a = ctx.wrap(a, dev, "a");
+  const aclTensor *d_cw = ctx.wrap(conv_weight, dev, "conv_weight");
+  const aclTensor *d_cs = ctx.wrap(conv_flat, dev, "conv_state(flat)");
+  const aclTensor *d_al = ctx.wrap(a_log, dev, "a_log");
+  const aclTensor *d_dt = ctx.wrap(dt_bias, dev, "dt_bias");
+  const aclTensor *d_ss = ctx.wrap(ssm_flat, dev, "ssm_state(flat)");
+  const aclTensor *d_pg = ctx.wrap(pages, dev, "pages");
+  const aclTensor *d_st = ctx.wrap(starts, dev, "starts");
+  const aclTensor *d_ac = ctx.wrap(num_accepted_tokens, dev, "num_accepted_tokens");
+  const aclTensor *d_nw = ctx.wrap(norm_weight, dev, "norm_weight");
+  const aclTensor *d_co = ctx.wrap(conv_out_scratch, dev, "conv_out_scratch");
+  const aclTensor *d_out = ctx.wrap(out, dev, "out");
 
   uint64_t ws_size = 0;
   aclOpExecutor *executor = nullptr;
@@ -265,8 +330,12 @@ static void mega_gdn_paged_prefill(
     int64_t num_matrices,
     bool global_null) {
   TORCH_CHECK(g_rt != nullptr, "xllm_gdn_ext not initialized");
-  TORCH_CHECK(conv_state.dim() == 3 && ssm_cache.dim() == 4,
-              "Expected 3D conv_state and 4D ssm_cache");
+  TORCH_CHECK(conv_state.dim() == 3,
+              "xllm_gdn_ext: mega_gdn_paged_prefill expected 3D conv_state, got dim=",
+              conv_state.dim(), " sizes=", conv_state.sizes());
+  TORCH_CHECK(ssm_cache.dim() == 4,
+              "xllm_gdn_ext: mega_gdn_paged_prefill expected 4D ssm_cache, got dim=",
+              ssm_cache.dim(), " sizes=", ssm_cache.sizes());
   const auto dev = mixed_qkv.device();
   c10_npu::NPUGuard guard(dev);
 
@@ -278,29 +347,29 @@ static void mega_gdn_paged_prefill(
   const int64_t conv_stride = conv_state.stride(0);
   const int64_t ssm_stride = ssm_cache.stride(0);
 
-  Tensor conv_flat = flat_bank_view(conv_state, conv_slots, conv_stride, conv_len * conv_dim);
-  Tensor ssm_flat = flat_bank_view(ssm_cache, ssm_slots, ssm_stride, nv * 128 * 128);
+  Tensor conv_flat = flat_bank_view(conv_state, dev, "conv_state", conv_slots, conv_stride, conv_len * conv_dim);
+  Tensor ssm_flat = flat_bank_view(ssm_cache, dev, "ssm_cache", ssm_slots, ssm_stride, nv * 128 * 128);
 
   AclCtx ctx;
-  const aclTensor *d_qkv = ctx.wrap(mixed_qkv, dev);
-  const aclTensor *d_b = ctx.wrap(b, dev);
-  const aclTensor *d_a = ctx.wrap(a, dev);
-  const aclTensor *d_z = ctx.wrap(z, dev);
-  const aclTensor *d_cw = ctx.wrap(conv_weight, dev);
-  const aclTensor *d_cs = ctx.wrap(conv_flat, dev);
-  const aclTensor *d_al = ctx.wrap(a_log, dev);
-  const aclTensor *d_dt = ctx.wrap(dt_bias, dev);
-  const aclTensor *d_cri = ctx.wrap(conv_read_indices, dev);
-  const aclTensor *d_cwi = ctx.wrap(conv_write_indices, dev);
-  const aclTensor *d_sri = ctx.wrap(ssm_read_indices, dev);
-  const aclTensor *d_swi = ctx.wrap(ssm_write_indices, dev);
-  const aclTensor *d_ss = ctx.wrap(ssm_flat, dev);
-  const aclTensor *d_ml = ctx.wrap(mask_lower, dev);
-  const aclTensor *d_mf = ctx.wrap(mask_full, dev);
-  const aclTensor *d_mi = ctx.wrap(minus_identity, dev);
-  const aclTensor *d_cu = ctx.wrap(cu_seqlens, dev);
-  const aclTensor *d_nw = ctx.wrap(norm_weight, dev);
-  const aclTensor *d_out = ctx.wrap(out, dev);
+  const aclTensor *d_qkv = ctx.wrap(mixed_qkv, dev, "mixed_qkv");
+  const aclTensor *d_b = ctx.wrap(b, dev, "b");
+  const aclTensor *d_a = ctx.wrap(a, dev, "a");
+  const aclTensor *d_z = ctx.wrap(z, dev, "z");
+  const aclTensor *d_cw = ctx.wrap(conv_weight, dev, "conv_weight");
+  const aclTensor *d_cs = ctx.wrap(conv_flat, dev, "conv_state(flat)");
+  const aclTensor *d_al = ctx.wrap(a_log, dev, "a_log");
+  const aclTensor *d_dt = ctx.wrap(dt_bias, dev, "dt_bias");
+  const aclTensor *d_cri = ctx.wrap(conv_read_indices, dev, "conv_read_indices");
+  const aclTensor *d_cwi = ctx.wrap(conv_write_indices, dev, "conv_write_indices");
+  const aclTensor *d_sri = ctx.wrap(ssm_read_indices, dev, "ssm_read_indices");
+  const aclTensor *d_swi = ctx.wrap(ssm_write_indices, dev, "ssm_write_indices");
+  const aclTensor *d_ss = ctx.wrap(ssm_flat, dev, "ssm_cache(flat)");
+  const aclTensor *d_ml = ctx.wrap(mask_lower, dev, "mask_lower");
+  const aclTensor *d_mf = ctx.wrap(mask_full, dev, "mask_full");
+  const aclTensor *d_mi = ctx.wrap(minus_identity, dev, "minus_identity");
+  const aclTensor *d_cu = ctx.wrap(cu_seqlens, dev, "cu_seqlens");
+  const aclTensor *d_nw = ctx.wrap(norm_weight, dev, "norm_weight");
+  const aclTensor *d_out = ctx.wrap(out, dev, "out");
 
   const int64_t ffts = g_rt->ffts_addr();
   uint64_t ws_size = 0;
