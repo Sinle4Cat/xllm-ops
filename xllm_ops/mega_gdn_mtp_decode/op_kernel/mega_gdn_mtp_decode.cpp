@@ -65,7 +65,7 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   }
   REGISTER_TILING_DEFAULT(MegaGdnMtpDecodeTilingData);
   GET_TILING_DATA_WITH_STRUCT(MegaGdnMtpDecodeTilingData, td, tiling);
-  (void)workspace;
+  auto* pQkFp32Ws = reinterpret_cast<__gm__ float*>(AscendC::GetUserWorkspace(workspace));
 
   const int32_t B   = static_cast<int32_t>(td.batch_size);
   const int32_t S   = static_cast<int32_t>(td.sequence_length);
@@ -181,13 +181,13 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   } else if (TILING_KEY_IS(110)) {
     mega_gdn_mtp_opt::RunFusedQkGroup<false, 0, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV);
   } else if (TILING_KEY_IS(204)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, 4, NK, NV, 1);
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, 4, NK, NV, 1, pQkFp32Ws);
   } else if (TILING_KEY_IS(214)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, 4, NK, NV, 1);
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, 4, NK, NV, 1, pQkFp32Ws);
   } else if (TILING_KEY_IS(200)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV, SIW);
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV, SIW, pQkFp32Ws);
   } else if (TILING_KEY_IS(210)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV, SIW);
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, float>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f32, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f32, pOut, B, S, NK, NV, SIW, pQkFp32Ws);
   // FP16 ssm_state (10100..10214)
   } else if (TILING_KEY_IS(10104)) {
     mega_gdn_mtp_opt::RunFusedQkGroup<true, 4, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, 4, NK, NV);
@@ -198,13 +198,13 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   } else if (TILING_KEY_IS(10110)) {
     mega_gdn_mtp_opt::RunFusedQkGroup<false, 0, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, S, NK, NV);
   } else if (TILING_KEY_IS(10204)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, 4, NK, NV, 1);
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, 4, NK, NV, 1, pQkFp32Ws);
   } else if (TILING_KEY_IS(10214)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, 4, NK, NV, 1);
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, 4, NK, NV, 1, pQkFp32Ws);
   } else if (TILING_KEY_IS(10200)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, S, NK, NV, SIW);
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, S, NK, NV, SIW, pQkFp32Ws);
   } else if (TILING_KEY_IS(10210)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, S, NK, NV, SIW);
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, half>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_f16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_f16, pOut, B, S, NK, NV, SIW, pQkFp32Ws);
   // BF16 ssm_state (20100..20214)
   } else if (TILING_KEY_IS(20104)) {
     mega_gdn_mtp_opt::RunFusedQkGroup<true, 4, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, 4, NK, NV);
@@ -215,13 +215,13 @@ extern "C" __global__ __aicore__ void mega_gdn_mtp_decode(
   } else if (TILING_KEY_IS(20110)) {
     mega_gdn_mtp_opt::RunFusedQkGroup<false, 0, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, S, NK, NV);
   } else if (TILING_KEY_IS(20204)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, 4, NK, NV, 1);
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, 4, NK, NV, 1, pQkFp32Ws);
   } else if (TILING_KEY_IS(20214)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, 4, NK, NV, 1);
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, 4, NK, NV, 1, pQkFp32Ws);
   } else if (TILING_KEY_IS(20200)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, S, NK, NV, SIW);
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, S, NK, NV, SIW, pQkFp32Ws);
   } else if (TILING_KEY_IS(20210)) {
-    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, S, NK, NV, SIW);
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, bfloat16_t>(pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, pSS_bf16, pRI, pWI, pAcc, pNW, pCO, pCSO, pSSO_bf16, pOut, B, S, NK, NV, SIW, pQkFp32Ws);
   }
 }
 #endif

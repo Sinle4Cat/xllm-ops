@@ -106,6 +106,9 @@ public:
         convStateOutRaw_ = reinterpret_cast<__gm__ T *>(convStateOut);
         this->packedQkvYGm.SetGlobalBuffer(
             reinterpret_cast<__gm__ NsCausalConv1d::PackedQkvT *>(packedQkv));
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+        this->SetPackedQkvRaw(packedQkv);
+#endif
         this->InitSharedBuffersAndEvents();
     }
 
@@ -189,9 +192,15 @@ public:
         }
     }
 
+    template <typename OutPackedT = NsCausalConv1d::PackedQkvT>
     __aicore__ inline void ProcessSingle(int32_t readCacheIndex,
                                          int32_t writeCacheIndex,
-                                         bool separateSource = false)
+                                         bool separateSource = false,
+                                         bool skipStateWriteback = false
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+                                         , NsCausalConv1d::Fp16SafeRangeStats *fp16SafeStats = nullptr
+#endif
+                                         )
     {
         const int32_t processReadCacheIndex =
             separateSource && readCacheIndex >= 0 ? 0 : readCacheIndex;
@@ -210,29 +219,41 @@ public:
         if (task.valid && writeCacheIndex >= minValid && writeCacheIndex < static_cast<int32_t>(this->tilingData_->numCacheLines)) {
             const bool hasInit = (readCacheIndex >= minValid && readCacheIndex < static_cast<int32_t>(this->tilingData_->numCacheLines));
             const int32_t effReadIdx = (separateSource && hasInit) ? 0 : readCacheIndex;
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+            this->template ProcessFnChunkPacked<OutPackedT>(
+                effReadIdx, writeCacheIndex, hasInit, 0,
+                tokenCount, task.tokenStart, task.tokenEnd - task.tokenStart,
+                task.channelStart, task.baseDimSize,
+                static_cast<int32_t>(this->tilingData_->dim),
+                skipStateWriteback, fp16SafeStats);
+#else
+            (void)skipStateWriteback;
             this->ProcessFnChunk(
                 effReadIdx, writeCacheIndex, hasInit, 0,
                 tokenCount, task.tokenStart, task.tokenEnd - task.tokenStart,
                 task.channelStart, task.baseDimSize,
                 static_cast<int32_t>(this->tilingData_->dim));
-            if (task.tokenEnd == tokenCount) {
-                CleanConvStateRows(
-                    writeCacheIndex, 0,
-                    static_cast<int32_t>(this->tilingData_->width) - 1,
-                    task.channelStart, task.baseDimSize);
-            }
-            if (task.tokenTileId == 0 && hasInit && readCacheIndex != writeCacheIndex) {
-                CopyCheckpointTail(effReadIdx, writeCacheIndex,
-                                   task.channelStart, task.baseDimSize,
-                                   separateSource);
-                if (readCacheIndex >= 0 &&
-                    (separateSource ||
-                     readCacheIndex != writeCacheIndex)) {
+#endif
+            if (!skipStateWriteback) {
+                if (task.tokenEnd == tokenCount) {
                     CleanConvStateRows(
-                        writeCacheIndex,
+                        writeCacheIndex, 0,
                         static_cast<int32_t>(this->tilingData_->width) - 1,
-                        static_cast<int32_t>(this->tilingData_->stateLen),
                         task.channelStart, task.baseDimSize);
+                }
+                if (task.tokenTileId == 0 && hasInit && readCacheIndex != writeCacheIndex) {
+                    CopyCheckpointTail(effReadIdx, writeCacheIndex,
+                                       task.channelStart, task.baseDimSize,
+                                       separateSource);
+                    if (readCacheIndex >= 0 &&
+                        (separateSource ||
+                         readCacheIndex != writeCacheIndex)) {
+                        CleanConvStateRows(
+                            writeCacheIndex,
+                            static_cast<int32_t>(this->tilingData_->width) - 1,
+                            static_cast<int32_t>(this->tilingData_->stateLen),
+                            task.channelStart, task.baseDimSize);
+                    }
                 }
             }
         }
@@ -240,11 +261,17 @@ public:
         this->pipe.Destroy();
     }
 
+    template <typename OutPackedT = NsCausalConv1d::PackedQkvT>
     __aicore__ inline void Process(__gm__ int32_t *readStateIndices,
                                    __gm__ int32_t *writeStateIndices,
                                    __gm__ int32_t *cuSeqlens,
                                    int32_t batch,
-                                   bool useCompactSnapshot)
+                                   bool useCompactSnapshot,
+                                   bool skipStateWriteback = false
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+                                   , NsCausalConv1d::Fp16SafeRangeStats *fp16SafeStats = nullptr
+#endif
+                                   )
     {
         const int32_t blockIdx = static_cast<int32_t>(AscendC::GetBlockIdx());
         const int32_t tokenCount = static_cast<int32_t>(this->tilingData_->cuSeqlen);
@@ -297,34 +324,47 @@ public:
                         useCompactSnapshot && hasInit
                             ? seq
                             : readCacheIndex;
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+                    this->template ProcessFnChunkPacked<OutPackedT>(
+                        processReadCacheIndex, writeCacheIndex,
+                        hasInit,
+                        seqStart, seqEnd - seqStart, cursor, tileLen,
+                        task.channelStart, task.baseDimSize,
+                        static_cast<int32_t>(this->tilingData_->dim),
+                        skipStateWriteback, fp16SafeStats);
+#else
+                    (void)skipStateWriteback;
                     this->ProcessFnChunk(
                         processReadCacheIndex, writeCacheIndex,
                         hasInit,
                         seqStart, seqEnd - seqStart, cursor, tileLen,
                         task.channelStart, task.baseDimSize,
                         static_cast<int32_t>(this->tilingData_->dim));
-                    if (tileEnd == seqEnd) {
-                        CleanConvStateRows(
-                            writeCacheIndex, 0,
-                            static_cast<int32_t>(this->tilingData_->width) - 1,
-                            task.channelStart, task.baseDimSize);
-                    }
-                    if (cursor == seqStart && hasInit && readCacheIndex != writeCacheIndex) {
-                        CopyCheckpointTail(processReadCacheIndex,
-                                           writeCacheIndex,
-                                           task.channelStart,
-                                           task.baseDimSize,
-                                           useCompactSnapshot);
-                        if (processReadCacheIndex >= 0 &&
-                            (useCompactSnapshot ||
-                             processReadCacheIndex != writeCacheIndex)) {
+#endif
+                    if (!skipStateWriteback) {
+                        if (tileEnd == seqEnd) {
                             CleanConvStateRows(
-                                writeCacheIndex,
-                                static_cast<int32_t>(this->tilingData_->width) -
-                                    1,
-                                static_cast<int32_t>(
-                                    this->tilingData_->stateLen),
+                                writeCacheIndex, 0,
+                                static_cast<int32_t>(this->tilingData_->width) - 1,
                                 task.channelStart, task.baseDimSize);
+                        }
+                        if (cursor == seqStart && hasInit && readCacheIndex != writeCacheIndex) {
+                            CopyCheckpointTail(processReadCacheIndex,
+                                               writeCacheIndex,
+                                               task.channelStart,
+                                               task.baseDimSize,
+                                               useCompactSnapshot);
+                            if (processReadCacheIndex >= 0 &&
+                                (useCompactSnapshot ||
+                                 processReadCacheIndex != writeCacheIndex)) {
+                                CleanConvStateRows(
+                                    writeCacheIndex,
+                                    static_cast<int32_t>(this->tilingData_->width) -
+                                        1,
+                                    static_cast<int32_t>(
+                                        this->tilingData_->stateLen),
+                                    task.channelStart, task.baseDimSize);
+                            }
                         }
                     }
                 }
@@ -431,13 +471,25 @@ private:
     bool globalNull_ = false;
 };
 
+__aicore__ inline int32_t VectorTaskId()
+{
+#if defined(__DAV_C220_VEC__) || defined(__DAV_VEC__)
+    return static_cast<int32_t>(AscendC::GetBlockIdx() / 2 * 2 + AscendC::GetSubBlockIdx());
+#else
+    return 0;
+#endif
+}
+
+template <typename OutPackedT = NsCausalConv1d::PackedQkvT>
 __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
                            GM_ADDR convStateIn, GM_ADDR convStateOut,
                            GM_ADDR readStateIndices, GM_ADDR writeStateIndices,
                            GM_ADDR cuSeqlens, GM_ADDR packedQkv,
                            GM_ADDR compactConvStateSnapshot,
                            const GdnPrefillFrontendTilingData &frontendTiling,
-                           uint32_t batchSize, uint32_t convStateLen)
+                           uint32_t batchSize, uint32_t convStateLen,
+                           GM_ADDR fp16SafeFlagsPtr = nullptr,
+                           bool isFallbackPass = false)
 {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_VEC__)
     CausalConv1dTilingData tiling{};
@@ -474,6 +526,16 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
     op.Init(mixedQkv, convWeight, convStateIn, convStateOut, packedQkv, &tiling);
     auto readIndices = reinterpret_cast<__gm__ int32_t *>(readStateIndices);
     auto writeIndices = reinterpret_cast<__gm__ int32_t *>(writeStateIndices);
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+    NsCausalConv1d::Fp16SafeRangeStats safeStats{};
+    const bool collectSafeStats =
+        AscendC::IsSameType<OutPackedT, half>::value &&
+        fp16SafeFlagsPtr != nullptr && !isFallbackPass;
+    NsCausalConv1d::Fp16SafeRangeStats *safeStatsPtr =
+        collectSafeStats ? &safeStats : nullptr;
+#else
+    (void)fp16SafeFlagsPtr;
+#endif
     if (batchSize == 1) {
         const int32_t readCacheIndex = readIndices[0];
         const int32_t writeCacheIndex = writeIndices[0];
@@ -484,54 +546,109 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
                                  frontendTiling.conv_state_slots) &&
             readCacheIndex == writeCacheIndex;
         if (useCompactSnapshot) {
-            op.SnapshotInitialStates(compactConvStateSnapshot, readIndices, 1);
-            // No token tile may read or overwrite the aliased cache slot until
-            // every channel slice of sequence 0 has reached the snapshot.
+            if (!isFallbackPass) {
+                op.SnapshotInitialStates(compactConvStateSnapshot, readIndices, 1);
+                // No token tile may read or overwrite the aliased cache slot until
+                // every channel slice of sequence 0 has reached the snapshot.
 #if defined(GDN_PREFILL_ARCH_A5)
-            pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+                pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
 #else
 #if defined(__DAV_C220_VEC__)
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
 #endif
-            AscendC::SyncAll();
+                AscendC::SyncAll();
 #endif
+            }
             op.UseCompactSnapshot(compactConvStateSnapshot, &tiling);
         }
-        op.ProcessSingle(readCacheIndex, writeCacheIndex,
-                         useCompactSnapshot);
+        op.template ProcessSingle<OutPackedT>(
+            readCacheIndex, writeCacheIndex, useCompactSnapshot, isFallbackPass
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+            , safeStatsPtr
+#endif
+        );
     } else {
         const bool useCompactSnapshot =
             compactConvStateSnapshot != nullptr &&
             op.NeedsCompactSnapshot(readIndices, writeIndices,
                                     static_cast<int32_t>(batchSize));
         if (useCompactSnapshot) {
-            op.SnapshotInitialStates(compactConvStateSnapshot, readIndices,
-                                     static_cast<int32_t>(batchSize));
+            if (!isFallbackPass) {
+                op.SnapshotInitialStates(compactConvStateSnapshot, readIndices,
+                                         static_cast<int32_t>(batchSize));
 #if defined(GDN_PREFILL_ARCH_A5)
-            pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+                pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
 #else
 #if defined(__DAV_C220_VEC__)
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
 #endif
-            AscendC::SyncAll();
+                AscendC::SyncAll();
 #endif
+            }
             op.UseCompactSnapshot(compactConvStateSnapshot, &tiling);
         }
-        op.Process(readIndices, writeIndices,
-                   reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
-                   static_cast<int32_t>(batchSize), useCompactSnapshot);
+        op.template Process<OutPackedT>(
+            readIndices, writeIndices,
+            reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
+            static_cast<int32_t>(batchSize), useCompactSnapshot, isFallbackPass
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+            , safeStatsPtr
+#endif
+        );
+    }
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+    if (collectSafeStats) {
+        int32_t fallbackFlag = 0;
+        if (safeStats.vElemCount > 0) {
+            const bool vMaxUnsafe = !(safeStats.vMax <= 512.0f);
+            const bool vSmallUnsafe =
+                !(safeStats.vClampedSum >=
+                  0.005f * static_cast<float>(safeStats.vElemCount));
+            if (vMaxUnsafe || vSmallUnsafe) {
+                fallbackFlag = 1;
+            }
+        }
+        if (safeStats.qkHeadCount > 0) {
+            // sumF[h] = ||head_h||_2^2; clamp at 0.32f (= 128 * 0.05^2).
+            // Overflow: 262144.0f (= 512^2); small-value: 0.0032f (= 128 * 0.005^2).
+            const bool qkMaxUnsafe = !(safeStats.qkMaxSq <= 262144.0f);
+            const bool qkSmallUnsafe =
+                !(safeStats.qkClampedSqSum >=
+                  0.0032f * static_cast<float>(safeStats.qkHeadCount));
+            if (qkMaxUnsafe || qkSmallUnsafe) {
+                fallbackFlag = 1;
+            }
+        }
+        const int32_t taskId = VectorTaskId();
+        AscendC::GlobalTensor<int32_t> flagGm;
+        flagGm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ int32_t *>(fp16SafeFlagsPtr));
+        const int64_t flagOffset = static_cast<int64_t>(taskId) * 16;
+        flagGm.SetValue(flagOffset, fallbackFlag);
+        __asm__ __volatile__("");
+        AscendC::DataCacheCleanAndInvalid<
+            int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+            AscendC::DcciDst::CACHELINE_ALL>(flagGm[flagOffset]);
+        __asm__ __volatile__("");
     }
 #endif
-}
-
-__aicore__ inline int32_t VectorTaskId()
-{
-#if defined(__DAV_C220_VEC__) || defined(__DAV_VEC__)
-    return static_cast<int32_t>(AscendC::GetBlockIdx() / 2 * 2 + AscendC::GetSubBlockIdx());
 #else
-    return 0;
+    (void)mixedQkv;
+    (void)convWeight;
+    (void)convStateIn;
+    (void)convStateOut;
+    (void)readStateIndices;
+    (void)writeStateIndices;
+    (void)cuSeqlens;
+    (void)packedQkv;
+    (void)compactConvStateSnapshot;
+    (void)frontendTiling;
+    (void)batchSize;
+    (void)convStateLen;
+    (void)fp16SafeFlagsPtr;
+    (void)isFallbackPass;
 #endif
 }
 
@@ -713,6 +830,14 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(cur);
         }
         AscendC::Mul(gOut[cur][0], negExpARows[0], betaX[0], elements);
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+        if constexpr (AscendC::IsSameType<BetaT, half>::value) {
+            AscendC::Cast(betaOut[cur][0].template ReinterpretCast<half>(), betaFp32[0],
+                          AscendC::RoundMode::CAST_RINT, elements);
+        } else {
+            AscendC::Cast(betaOut[cur][0], betaFp32[0], AscendC::RoundMode::CAST_RINT, elements);
+        }
+#else
         AscendC::Cast(betaOut[cur][0], betaFp32[0], AscendC::RoundMode::CAST_RINT, elements);
         if constexpr (AscendC::IsSameType<BetaT, half>::value) {
             AscendC::PipeBarrier<PIPE_V>();
@@ -721,6 +846,7 @@ __aicore__ inline void PrepareGate(GM_ADDR aPtr, GM_ADDR bPtr, GM_ADDR aLogPtr, 
             AscendC::Cast(betaOut[cur][0].template ReinterpretCast<half>(), betaFp32[0],
                           AscendC::RoundMode::CAST_RINT, elements);
         }
+#endif
         if (roundGToBf16) {
             AscendC::PipeBarrier<PIPE_V>();
             auto gRoundScratch = tmp.template ReinterpretCast<bfloat16_t>();

@@ -67,65 +67,12 @@ __aicore__ inline int32_t CompactActiveBatchesViaUb(
   return activeB;
 }
 
-// Compute GDN gates (decay = exp(g_fp32), beta = sigmoid(b_fp32)) without
-// BF16-rounding g, matching official vLLM-Ascend fused_gdn_gating FP32 g semantics.
+// Compute GDN gates (decay = exp(g_fp32), beta = sigmoid(b_fp32)) via pure-FP32
+// compensated log1p softplus without BF16 round-trips.
 __aicore__ inline void ComputeGates64PagedToRegs(int32_t N,
                                                  float* decayReg,
                                                  float* betaReg) {
-  auto* aPackBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbAPackBf16);
-  auto* bPackBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbBPackBf16);
-  auto* aPackFp32 = reinterpret_cast<__ubuf__ float*>(kUbAPackFp32);
-  auto* bPackFp32 = reinterpret_cast<__ubuf__ float*>(kUbBPackFp32);
-  auto* expAPack  = reinterpret_cast<__ubuf__ float*>(kUbExpAPack);
-  auto* dtPack    = reinterpret_cast<__ubuf__ float*>(kUbDtPack);
-  auto* decayFp32 = reinterpret_cast<__ubuf__ float*>(kUbDecayFp32);
-  auto* betaFp32  = reinterpret_cast<__ubuf__ float*>(kUbBetaFp32);
-  auto* tmp0      = reinterpret_cast<__ubuf__ float*>(kUbGateTmp0);
-  auto* tmp1      = reinterpret_cast<__ubuf__ float*>(kUbGateTmp1);
-  auto* ones64    = reinterpret_cast<__ubuf__ float*>(kUbOnes64);
-  auto* twenty64  = reinterpret_cast<__ubuf__ float*>(kUbTwenty64);
-
-  set_flag(PIPE_S, PIPE_V, EVENT_ID2);
-  wait_flag(PIPE_S, PIPE_V, EVENT_ID2);
-
-  vconv_bf162f32(aPackFp32, aPackBf16, 1, 1, 1, 8, 4);
-  vconv_bf162f32(bPackFp32, bPackBf16, 1, 1, 1, 8, 4);
-  pipe_barrier(PIPE_V);
-
-  vadd(tmp1, aPackFp32, dtPack, 1, 1, 1, 1, 8, 8, 8);
-  vmuls(tmp0, bPackFp32, -1.0f, 1, 1, 1, 8, 8);
-  pipe_barrier(PIPE_V);
-
-  vmin(decayFp32, tmp1, twenty64, 1, 1, 1, 1, 8, 8, 8);
-  vexp(tmp0, tmp0, 1, 1, 1, 8, 8);
-  pipe_barrier(PIPE_V);
-
-  vexp(decayFp32, decayFp32, 1, 1, 1, 8, 8);
-  vadds(tmp0, tmp0, 1.0f, 1, 1, 1, 8, 8);
-  pipe_barrier(PIPE_V);
-
-  vadds(decayFp32, decayFp32, 1.0f, 1, 1, 1, 8, 8);
-  vdiv(betaFp32, ones64, tmp0, 1, 1, 1, 1, 8, 8, 8);
-  pipe_barrier(PIPE_V);
-
-  vln(decayFp32, decayFp32, 1, 1, 1, 8, 8);
-  pipe_barrier(PIPE_V);
-
-  vmax(tmp1, tmp1, decayFp32, 1, 1, 1, 1, 8, 8, 8);
-  pipe_barrier(PIPE_V);
-
-  vmul(decayFp32, tmp1, expAPack, 1, 1, 1, 1, 8, 8, 8);
-  pipe_barrier(PIPE_V);
-  vmuls(decayFp32, decayFp32, -1.0f, 1, 1, 1, 8, 8);
-  pipe_barrier(PIPE_V);
-  vexp(decayFp32, decayFp32, 1, 1, 1, 8, 8);
-
-  set_flag(PIPE_V, PIPE_S, EVENT_ID2);
-  wait_flag(PIPE_V, PIPE_S, EVENT_ID2);
-  for (int32_t i = 0; i < N; ++i) {
-    decayReg[i] = decayFp32[i];
-    betaReg[i]  = betaFp32[i];
-  }
+  ComputeGates64MtpToRegs(N, decayReg, betaReg);
 }
 
 __aicore__ inline void PrecomputeGatesPagedViaMte2(
@@ -241,7 +188,7 @@ __aicore__ inline int32_t RunPagedHeadRecurrent(
   auto* accBuf  = reinterpret_cast<__ubuf__ float*>(kUbAcc);
   auto* predBuf = reinterpret_cast<__ubuf__ float*>(kUbPred);
   auto* brcVec  = reinterpret_cast<__ubuf__ float*>(kUbBrcVec);
-  auto* roCache = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbRoCache);
+  auto* roCache = reinterpret_cast<__ubuf__ float*>(kUbRoCache);
 
   for (int32_t t = 0; t < qLen; ++t) {
     const int32_t srcBuf = initBuf ^ (t & 1);
@@ -255,7 +202,7 @@ __aicore__ inline int32_t RunPagedHeadRecurrent(
     __ubuf__ float* qRow          = qBaseFp32 + t * kHeadDim;
     __ubuf__ float* kRow          = kBaseFp32 + t * kHeadDim;
     __ubuf__ bfloat16_t* vBf16Row = vBaseBf16 + t * kHeadDim;
-    __ubuf__ bfloat16_t* roRow    = roCache   + t * kHeadDim;
+    __ubuf__ float* roRow         = roCache   + t * kHeadDim;
     float decayVal = headDecay[t];
     float betaVal  = headBeta[t];
 
@@ -368,10 +315,8 @@ __aicore__ inline int32_t RunPagedHeadRecurrent(
       }
     }
 
-    // Step 6: Readout = hDst^T * q_t (overlaps with MTE3 checkpoint store!)
-    MatVec128<Fla>(predBuf, hDst, qRow, brcVec, accBuf);
-    vconv_f322bf16r(roRow, predBuf, 2, 1, 1, 4, 8);
-    pipe_barrier(PIPE_V);
+    // Step 6: Readout = hDst^T * q_t directly into FP32 roCache (overlaps with MTE3 checkpoint store!)
+    MatVec128<Fla>(roRow, hDst, qRow, brcVec, accBuf);
   }
 
   // Next head's H_init was prefetched into the last step's srcBuf = initBuf ^ ((qLen - 1) & 1).
@@ -458,6 +403,7 @@ __aicore__ inline void RunPagedFusedQkGroup(
       kUbQkRegion + (keepAllVInUb ? Q * 1024 : 17408));
 
   bool outStorePending = false;
+  bool outStoreUsesRoCache = false;
   bool mte3ToV[2]    = {false, false};
   bool mte3ToMte2[2] = {false, false};
   int32_t curInitBuf = 0;
@@ -579,25 +525,38 @@ __aicore__ inline void RunPagedFusedQkGroup(
       pipe_barrier(PIPE_V);
 
       for (int32_t ct = 0; ct < cs; ++ct) {
-        __ubuf__ float* aRow = convAcc + ct * rowElems;
-        __ubuf__ float* in0  = convInFp32 + ct * rowElems;
-        vmul(aRow, convWFp32 + 0 * rowElems, in0 + 0 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-        vmla(aRow, convWFp32 + 1 * rowElems, in0 + 1 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-        vmla(aRow, convWFp32 + 2 * rowElems, in0 + 2 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-        vmla(aRow, convWFp32 + 3 * rowElems, in0 + 3 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+        vmul(convAcc + ct * rowElems, convWFp32 + 0 * rowElems, convInFp32 + (ct + 0) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
       }
+      pipe_barrier(PIPE_V);
+      for (int32_t ct = 0; ct < cs; ++ct) {
+        vmla(convAcc + ct * rowElems, convWFp32 + 1 * rowElems, convInFp32 + (ct + 1) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+      }
+      pipe_barrier(PIPE_V);
+      for (int32_t ct = 0; ct < cs; ++ct) {
+        vmla(convAcc + ct * rowElems, convWFp32 + 2 * rowElems, convInFp32 + (ct + 2) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+      }
+      pipe_barrier(PIPE_V);
+      for (int32_t ct = 0; ct < cs; ++ct) {
+        vmla(convAcc + ct * rowElems, convWFp32 + 3 * rowElems, convInFp32 + (ct + 3) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+      }
+      pipe_barrier(PIPE_V);
 
       vmuls(convTmp, convAcc, -1.0f, outRep, 1, 1, 8, 8); pipe_barrier(PIPE_V);
       vexp(convTmp, convTmp, outRep, 1, 1, 8, 8);         pipe_barrier(PIPE_V);
       vadds(convTmp, convTmp, 1.0f, outRep, 1, 1, 8, 8);  pipe_barrier(PIPE_V);
       vdiv(convAcc, convAcc, convTmp, outRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-      // BF16 roundtrip matches causal_conv1d_update output precision; ZERO convOut GM write!
+      // Keep Q, K in pure FP32 straight from convAcc; convert V to BF16; ZERO convOut GM write!
       vconv_f322bf16r(convOutBf16, convAcc, outRep, 1, 1, 4, 8); pipe_barrier(PIPE_V);
 
       for (int32_t ct = 0; ct < cs; ++ct) {
+        __ubuf__ float* srcAccRow = convAcc + ct * rowElems;
         __ubuf__ bfloat16_t* srcRow = convOutBf16 + ct * rowElems;
-        vconv_bf162f32(qCacheFp32 + (t0 + ct) * kHeadDim, srcRow + 0,        2, 1, 1, 8, 4);
-        vconv_bf162f32(kCacheFp32 + (t0 + ct) * kHeadDim, srcRow + kHeadDim, 2, 1, 1, 8, 4);
+        auto* qDstU16 = reinterpret_cast<__ubuf__ uint16_t*>(qCacheFp32 + (t0 + ct) * kHeadDim);
+        auto* qSrcU16 = reinterpret_cast<__ubuf__ uint16_t*>(srcAccRow + 0);
+        vor(qDstU16, qSrcU16, qSrcU16, 2, 1, 1, 1, 8, 8, 8);
+        auto* kDstU16 = reinterpret_cast<__ubuf__ uint16_t*>(kCacheFp32 + (t0 + ct) * kHeadDim);
+        auto* kSrcU16 = reinterpret_cast<__ubuf__ uint16_t*>(srcAccRow + kHeadDim);
+        vor(kDstU16, kSrcU16, kSrcU16, 2, 1, 1, 1, 8, 8, 8);
         if (keepAllVInUb) {
           for (int32_t lv = 0; lv < ratio; ++lv) {
             auto* vDstU16 = reinterpret_cast<__ubuf__ uint16_t*>(vRegionBf16 + (lv * qLen + t0 + ct) * kHeadDim);
@@ -613,12 +572,20 @@ __aicore__ inline void RunPagedFusedQkGroup(
     wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
 
     auto* accBuf = reinterpret_cast<__ubuf__ float*>(kUbAcc);
-    NormalizeQkRows<true>(qLen,  qCacheFp32, accBuf,
-                          reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
-                          reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
-    NormalizeQkRows<false>(qLen, kCacheFp32, accBuf,
-                           reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
-                           reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+    if (keepAllVInUb && qLen == Q && Q <= 16) {
+      NormalizeQkRows<false>(2 * Q, qCacheFp32, accBuf,
+                             reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
+                             reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+      vmuls(qCacheFp32, qCacheFp32, 0.0883883461356163f, static_cast<uint8_t>(2 * Q), 1, 1, 8, 8);
+      pipe_barrier(PIPE_V);
+    } else {
+      NormalizeQkRows<true>(qLen,  qCacheFp32, accBuf,
+                            reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
+                            reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+      NormalizeQkRows<false>(qLen, kCacheFp32, accBuf,
+                             reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
+                             reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+    }
 
     set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
     wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
@@ -655,6 +622,11 @@ __aicore__ inline void RunPagedFusedQkGroup(
              static_cast<int64_t>(hv + 1) * kSsmElems)
           : nullptr;
 
+      if (outStorePending && (qLen > 9 || outStoreUsesRoCache)) {
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+        outStorePending = false;
+        outStoreUsesRoCache = false;
+      }
       headInitBuf = RunPagedHeadRecurrent<Fla, StateT>(
           qLen, headInitBuf, mte3ToV, mte3ToMte2,
           hasNextHeadInGrp, nextHInitGm,
@@ -669,6 +641,7 @@ __aicore__ inline void RunPagedFusedQkGroup(
       if (outStorePending) {
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
         outStorePending = false;
+        outStoreUsesRoCache = false;
       }
       BatchedRmsNormSiluMtp(qLen);
       if (hasNextHeadInGrp) {
@@ -678,10 +651,11 @@ __aicore__ inline void RunPagedFusedQkGroup(
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
       wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
       copy_ubuf_to_gm(outGm + static_cast<int64_t>(qStart) * vWidth + hv * kHeadDim,
-                      reinterpret_cast<__ubuf__ bfloat16_t*>(kUbOutCache),
+                      reinterpret_cast<__ubuf__ bfloat16_t*>((qLen <= 9) ? kUbOutCache : kUbRoCache),
                       0, static_cast<uint16_t>(qLen), 8, 0, zOutStrideBlk);
       set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
       outStorePending = true;
+      outStoreUsesRoCache = (qLen > 9);
     }
     curInitBuf = headInitBuf;
   }
@@ -835,13 +809,21 @@ __aicore__ inline void RunPagedHeadBalanced(
         pipe_barrier(PIPE_V);
 
         for (int32_t t = 0; t < qLen; ++t) {
-          __ubuf__ float* aRow = convAcc + t * rowElems;
-          __ubuf__ float* in0  = convInFp32 + t * rowElems;
-          vmul(aRow, convWFp32 + 0 * rowElems, in0 + 0 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-          vmla(aRow, convWFp32 + 1 * rowElems, in0 + 1 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-          vmla(aRow, convWFp32 + 2 * rowElems, in0 + 2 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-          vmla(aRow, convWFp32 + 3 * rowElems, in0 + 3 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+          vmul(convAcc + t * rowElems, convWFp32 + 0 * rowElems, convInFp32 + (t + 0) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
         }
+        pipe_barrier(PIPE_V);
+        for (int32_t t = 0; t < qLen; ++t) {
+          vmla(convAcc + t * rowElems, convWFp32 + 1 * rowElems, convInFp32 + (t + 1) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+        }
+        pipe_barrier(PIPE_V);
+        for (int32_t t = 0; t < qLen; ++t) {
+          vmla(convAcc + t * rowElems, convWFp32 + 2 * rowElems, convInFp32 + (t + 2) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+        }
+        pipe_barrier(PIPE_V);
+        for (int32_t t = 0; t < qLen; ++t) {
+          vmla(convAcc + t * rowElems, convWFp32 + 3 * rowElems, convInFp32 + (t + 3) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+        }
+        pipe_barrier(PIPE_V);
 
         vmuls(convTmp, convAcc, -1.0f, outRep, 1, 1, 8, 8); pipe_barrier(PIPE_V);
         vexp(convTmp, convTmp, outRep, 1, 1, 8, 8);         pipe_barrier(PIPE_V);
@@ -924,13 +906,21 @@ __aicore__ inline void RunPagedHeadBalanced(
         pipe_barrier(PIPE_V);
 
         for (int32_t t = 0; t < qLen; ++t) {
-          __ubuf__ float* aRow = convAcc + t * rowElems;
-          __ubuf__ float* in0  = convInFp32 + t * rowElems;
-          vmul(aRow, convWFp32 + 0 * rowElems, in0 + 0 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-          vmla(aRow, convWFp32 + 1 * rowElems, in0 + 1 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-          vmla(aRow, convWFp32 + 2 * rowElems, in0 + 2 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
-          vmla(aRow, convWFp32 + 3 * rowElems, in0 + 3 * rowElems, rowRep, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+          vmul(convAcc + t * rowElems, convWFp32 + 0 * rowElems, convInFp32 + (t + 0) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
         }
+        pipe_barrier(PIPE_V);
+        for (int32_t t = 0; t < qLen; ++t) {
+          vmla(convAcc + t * rowElems, convWFp32 + 1 * rowElems, convInFp32 + (t + 1) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+        }
+        pipe_barrier(PIPE_V);
+        for (int32_t t = 0; t < qLen; ++t) {
+          vmla(convAcc + t * rowElems, convWFp32 + 2 * rowElems, convInFp32 + (t + 2) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+        }
+        pipe_barrier(PIPE_V);
+        for (int32_t t = 0; t < qLen; ++t) {
+          vmla(convAcc + t * rowElems, convWFp32 + 3 * rowElems, convInFp32 + (t + 3) * rowElems, rowRep, 1, 1, 1, 8, 8, 8);
+        }
+        pipe_barrier(PIPE_V);
 
         vmuls(convTmp, convAcc, -1.0f, outRep, 1, 1, 8, 8); pipe_barrier(PIPE_V);
         vexp(convTmp, convTmp, outRep, 1, 1, 8, 8);         pipe_barrier(PIPE_V);
@@ -1079,12 +1069,20 @@ __aicore__ inline void RunPagedHeadBalanced(
         vconv_bf162f32(qCacheFp32, qBf16[cur], static_cast<uint8_t>(2 * qLen), 1, 1, 8, 4);
         vconv_bf162f32(kCacheFp32, kBf16[cur], static_cast<uint8_t>(2 * qLen), 1, 1, 8, 4);
         pipe_barrier(PIPE_V);
-        NormalizeQkRows<true>(qLen,  qCacheFp32, accBuf,
-                              reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
-                              reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
-        NormalizeQkRows<false>(qLen, kCacheFp32, accBuf,
-                               reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
-                               reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+        if (qLen == 8) {
+          NormalizeQkRows<false>(16, qCacheFp32, accBuf,
+                                 reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
+                                 reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+          vmuls(qCacheFp32, qCacheFp32, 0.0883883461356163f, 16, 1, 1, 8, 8);
+          pipe_barrier(PIPE_V);
+        } else {
+          NormalizeQkRows<true>(qLen,  qCacheFp32, accBuf,
+                                reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
+                                reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+          NormalizeQkRows<false>(qLen, kCacheFp32, accBuf,
+                                 reinterpret_cast<__ubuf__ float*>(kUbRmsSum),
+                                 reinterpret_cast<__ubuf__ float*>(kUbBrcRms));
+        }
         cachedQkGrp = qkGrp;
       }
 
@@ -1180,6 +1178,7 @@ __aicore__ inline void RunPagedHeadBalanced(
   int32_t initBuf = 0;
   int32_t cachedQkGrp = -1;
   bool outStorePending = false;
+  bool outStoreUsesRoCache = false;
   bool zvWaitFree = false;
 
   for (int32_t k = 0; k < validCount; ++k) {
@@ -1251,6 +1250,11 @@ __aicore__ inline void RunPagedHeadBalanced(
            static_cast<int64_t>(vHv[k + 1]) * kSsmElems)
         : nullptr;
 
+    if (outStorePending && (qLen > 9 || outStoreUsesRoCache)) {
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+      outStorePending = false;
+      outStoreUsesRoCache = false;
+    }
     initBuf = RunPagedHeadRecurrent<Fla, StateT>(
         qLen, initBuf, mte3ToV, mte3ToMte2,
         hasNext, nextHInitGm,
@@ -1265,6 +1269,7 @@ __aicore__ inline void RunPagedHeadBalanced(
     if (outStorePending) {
       wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
       outStorePending = false;
+      outStoreUsesRoCache = false;
     }
     BatchedRmsNormSiluMtp(qLen);
     if (hasNext) {
@@ -1274,10 +1279,11 @@ __aicore__ inline void RunPagedHeadBalanced(
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
     copy_ubuf_to_gm(outGm + static_cast<int64_t>(qStart) * vWidth + hv * kHeadDim,
-                    reinterpret_cast<__ubuf__ bfloat16_t*>(kUbOutCache),
+                    reinterpret_cast<__ubuf__ bfloat16_t*>((qLen <= 9) ? kUbOutCache : kUbRoCache),
                     0, static_cast<uint16_t>(qLen), 8, 0, zOutStrideBlk);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
     outStorePending = true;
+    outStoreUsesRoCache = (qLen > 9);
   }
 
   if (outStorePending) {

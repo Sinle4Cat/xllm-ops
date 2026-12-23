@@ -274,14 +274,28 @@ uint64_t CalcUserWorkspaceBytes(uint32_t block_dim,
   const uint64_t conv_snap_bytes =
       static_cast<uint64_t>(batch_size) * conv_state_len * conv_dim * kDtypeBytes;
   const uint64_t token_mat_bytes = eff_tokens * heads * kChunkSize * kDtypeBytes;
-  const uint64_t s_mat_bytes = eff_matrices * kHeadDim * kHeadDim * kDtypeBytes;
+  // 64 KiB per (chunk, head) slot on A2/A3: BF16 S_i in first 32 KiB,
+  // overwritten in-place by FP32 precomputed Q@S (64 KiB) during chunk_h.
+  const uint64_t s_mat_bytes = eff_matrices * kHeadDim * kHeadDim * kFloatBytes;
   bytes += AlignWorkspace(std::max(conv_snap_bytes, token_mat_bytes));
   bytes += AlignWorkspace(std::max(token_mat_bytes, s_mat_bytes));
   bytes += AlignWorkspace(eff_tokens * heads * kHeadDim * kDtypeBytes);
   const uint64_t tile_bytes = kChunkSize * kChunkSize * kDtypeBytes;
-  bytes += AlignWorkspace(static_cast<uint64_t>(block_dim) * 4 * tile_bytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(block_dim) * 4 *
-                          (tile_bytes + kHActualPadBytes));
+  const uint64_t fp32_tile_bytes = kChunkSize * kChunkSize * kFloatBytes;
+  // A2/A3 FP32 mailboxes: kkt_ws + wy_a1 (FP32) + wy_a2 (BF16) = 163,840 B/blk;
+  // h_ws (2 FP32 + 2 BF16 padded tiles = 198,656 B/blk) aliases O slot-0
+  // (163,840 B/blk), and contiguous kkt_ws+h_ws (362,496 B/blk) fits paired H (330,752 B/blk).
+  bytes += AlignWorkspace(
+      static_cast<uint64_t>(block_dim) *
+      (2 * tile_bytes + fp32_tile_bytes + tile_bytes));
+  const uint64_t h_ws_per_block =
+      2 * (fp32_tile_bytes + kHActualPadBytes) +
+      2 * (tile_bytes + kHActualPadBytes);
+  bytes += AlignWorkspace(static_cast<uint64_t>(block_dim) * h_ws_per_block);
+  constexpr uint64_t kFp16SafeFlagStrideBytes = 64;
+  // 2*block_dim AIV flag lines + block_dim block-private AIC handoff lines.
+  bytes += AlignWorkspace(
+      static_cast<uint64_t>(block_dim) * 3ull * kFp16SafeFlagStrideBytes);
   if (use_stream_windows) {
     bytes += AlignWorkspace(static_cast<uint64_t>(heads) * kHeadDim * kHeadDim *
                             kFloatBytes);

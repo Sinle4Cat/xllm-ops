@@ -299,6 +299,20 @@ __tf__ PTO_INTERNAL void ReduceRowsFp32Normal(TileDataOut &dst,
       __cce_get_tile_ptr(src.data()));
   vcadd(dst_ptr, src_ptr, Rows, 1, 1, 8, false);
 }
+#if defined(__DAV_C220_VEC__) && !defined(GDN_A5_KERNEL)
+template <int32_t Cols>
+AICORE inline void LoadFp32RowsFast(
+    uint64_t ub_addr, __gm__ float *src_gm, int32_t rows)
+{
+  static_assert((Cols * static_cast<int32_t>(sizeof(float))) % 32 == 0,
+                "Row byte width must be 32B-aligned for copy_gm_to_ubuf");
+  constexpr int32_t BlocksPerRow =
+      Cols * static_cast<int32_t>(sizeof(float)) / 32;
+  __ubuf__ float *dst_ptr = reinterpret_cast<__ubuf__ float *>(ub_addr);
+  copy_gm_to_ubuf(dst_ptr, src_gm, 0, 1,
+                  static_cast<uint16_t>(rows * BlocksPerRow), 0, 0);
+}
+#endif
 #endif
 
 template <int32_t HiddenSize, int32_t Rows, int32_t OutputAddr,
@@ -397,8 +411,13 @@ AICORE inline void StoreChunkOutput(
           ? OutputComputeAddr
           : 164608;
   constexpr int32_t NormWeightFp32Addr = 181504;
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  // Exact FP32 1/sqrt(128) on A2/A3 for higher precision than FP16-rounded scale.
+  constexpr float OutputScale = 0.08838834764831845f;
+#else
   // torch FP16 tensor-scalar Mul converts 1/sqrt(128) to FP16 first.
   constexpr float OutputScale = 0.08837890625f;
+#endif
 
   UbND<float, HalfChunk, HiddenSize> output_fp32;
   TASSIGN(output_fp32, OutputFp32Addr);
@@ -451,15 +470,11 @@ AICORE inline void StoreChunkOutput(
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
 #if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
-    // Stay in FP32 across OutputScale (eliminating 4 redundant FP32<->FP16
-    // TCVT roundtrips), while preserving the public BF16 boundary before
-    // NormalizeRmsRows to match the unfused MegaChunkGdn -> GatedRmsNorm contract.
+    // Stay in pure FP32 across OutputScale straight into NormalizeRmsRows
+    // (eliminates artificial BF16 round-trip before RMSNorm for higher accuracy and speed).
     pipe_barrier(PIPE_V);
     TMULS(output_fp32, output_fp32, OutputScale);
     pipe_barrier(PIPE_V);
-    TCVT(output_public, output_fp32, pto::RoundMode::CAST_NONE);
-    pipe_barrier(PIPE_V);
-    TCVT(output_fp32, output_public, pto::RoundMode::CAST_NONE);
 #else
     pipe_barrier(PIPE_V);
     TCVT(output_fp32, output_compute, pto::RoundMode::CAST_NONE);
@@ -521,7 +536,11 @@ AICORE inline void StoreChunkOutput(
 #if defined(PTO_NPU_ARCH_A5)
     pipe_barrier(PIPE_V);
 #endif
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    TCVT(output_public, output_fp32, pto::RoundMode::CAST_RINT);
+#else
     TCVT(output_public, output_fp32, pto::RoundMode::CAST_ROUND);
+#endif
   } else if constexpr (!std::is_same_v<ComputeT, GDN_PUBLIC_DTYPE>) {
     pipe_barrier(PIPE_V);
     TCVT(output_fp32, output_compute, pto::RoundMode::CAST_NONE);
@@ -706,6 +725,15 @@ AICORE inline void PublishQKTile(
     Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
     shape.shape[3] = ChunkSize;
     shape.shape[4] = ChunkSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    GlobalTensor<float, decltype(shape),
+                 Stride<1, 1, 1, ChunkSize, 1>>
+        qk_global(
+            reinterpret_cast<__gm__ float *>(qk_mailbox) +
+                core_id * static_cast<int64_t>(ChunkSize) *
+                    ChunkSize,
+            shape);
+#else
     GlobalTensor<ComputeT, decltype(shape),
                  Stride<1, 1, 1, ChunkSize, 1>>
         qk_global(
@@ -713,6 +741,7 @@ AICORE inline void PublishQKTile(
                 core_id * static_cast<int64_t>(ChunkSize) *
                     ChunkSize,
             shape);
+#endif
     TSTORE(qk_global, qk_store);
   }
   if (strong_publish != 0) {
@@ -900,6 +929,16 @@ AICORE inline void PublishQKVTile(
           Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
           shape.shape[3] = quarter_valid_rows;
           shape.shape[4] = HiddenSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+          GlobalTensor<float, decltype(shape),
+                       Stride<1, 1, 1, HiddenSize, 1>>
+              qkv_global(
+                  reinterpret_cast<__gm__ float *>(qkv_mailbox) +
+                      core_id * static_cast<int64_t>(ChunkSize) *
+                          HiddenSize +
+                      static_cast<int64_t>(row_start) * HiddenSize,
+                  shape);
+#else
           GlobalTensor<ComputeT, decltype(shape),
                        Stride<1, 1, 1, HiddenSize, 1>>
               qkv_global(
@@ -908,6 +947,7 @@ AICORE inline void PublishQKVTile(
                           HiddenSize +
                       static_cast<int64_t>(row_start) * HiddenSize,
                   shape);
+#endif
           TSTORE(qkv_global, qkv_store);
         }
 
@@ -998,6 +1038,16 @@ AICORE inline void PublishQKVTile(
       Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
       shape.shape[3] = half_valid_rows;
       shape.shape[4] = HiddenSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      GlobalTensor<float, decltype(shape),
+                   Stride<1, 1, 1, HiddenSize, 1>>
+          qkv_global(
+              reinterpret_cast<__gm__ float *>(qkv_mailbox) +
+                  core_id * static_cast<int64_t>(ChunkSize) *
+                      HiddenSize +
+                  static_cast<int64_t>(row_start) * HiddenSize,
+              shape);
+#else
       GlobalTensor<ComputeT, decltype(shape),
                    Stride<1, 1, 1, HiddenSize, 1>>
           qkv_global(
@@ -1006,6 +1056,7 @@ AICORE inline void PublishQKVTile(
                       HiddenSize +
                   static_cast<int64_t>(row_start) * HiddenSize,
               shape);
+#endif
       TSTORE(qkv_global, qkv_store);
     }
 
@@ -1042,7 +1093,12 @@ AICORE inline void PublishGatedQKTile(
     uint32_t release_qk_mailbox, int32_t qk_ready_flag,
     int32_t qk_mailbox_free_flag, int32_t qk_gated_ready_flag,
     int32_t qk_gated_bottom_ready_flag = -1,
-    int32_t qk_gated_bottom_tail_ready_flag = -1)
+    int32_t qk_gated_bottom_tail_ready_flag = -1
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    , __gm__ float *qs_prefetch_gm = nullptr
+    , int32_t qs_prefetch_rows = 0
+#endif
+    )
 {
 #if defined(__DAV_C220_VEC__)
   constexpr int32_t HalfChunk = ChunkSize / 2;
@@ -1090,6 +1146,17 @@ AICORE inline void PublishGatedQKTile(
     }
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    // QSUbAddr (131840..164608) is completely unused in PublishGatedQKTile.
+    // Issue the 32 KiB FP32 precomputed QS DMA right after the tiny 512B G load
+    // so it hides 100% behind the 8192-elem G gating vector pipeline + QK wait!
+    if (qs_prefetch_gm != nullptr && qs_prefetch_rows > 0) {
+      LoadFp32RowsFast<HiddenSize>(
+          static_cast<uint64_t>(QSUbAddr), qs_prefetch_gm, qs_prefetch_rows);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    }
+#endif
 
     if (pipeline_qk) {
       Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
@@ -1476,6 +1543,41 @@ AICORE inline void PublishGatedQKTile(
            HalfChunk, ChunkSize, PadValue::Zero>
           qk_bf16;
       TASSIGN(qk_bf16, QKHalfUbAddr);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      // Finish reading row_gate_blocks at QKUbAddr on PIPE_V before MTE2 loads FP32 QK.
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+      UbND<float, HalfChunk, ChunkSize> qk_fp32;
+      TASSIGN(qk_fp32, QKUbAddr);
+      LoadFp32RowsFast<ChunkSize>(
+          static_cast<uint64_t>(QKUbAddr),
+          reinterpret_cast<__gm__ float *>(qk_mailbox) +
+              core_id * static_cast<int64_t>(ChunkSize) * ChunkSize +
+              static_cast<int64_t>(vec_id) * HalfChunk * ChunkSize,
+          local_rows);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      if (release_qk_mailbox != 0) {
+        ffts_cross_core_sync(
+            PIPE_MTE2,
+            1 | (2 << 4) | (qk_mailbox_free_flag << 8));
+      }
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      if (local_rows != HalfChunk) {
+        UbND<float, HalfChunk, ChunkSize, HalfChunk, ChunkSize, PadValue::Zero>
+            qk_padded;
+        TASSIGN(qk_padded, QKUbAddr);
+        UbND<float, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC, PadValue::Zero>
+            qk_live(local_rows, ChunkSize);
+        TASSIGN(qk_live, QKUbAddr);
+        TFILLPAD_INPLACE(qk_padded, qk_live);
+        pipe_barrier(PIPE_V);
+      }
+      UbND<float, HalfChunk, ChunkSize> coefficients;
+      TASSIGN(coefficients, CoeffUbAddr);
+      TMUL(qk_fp32, qk_fp32, coefficients);
+      pipe_barrier(PIPE_V);
+      TCVT(qk_bf16, qk_fp32, pto::RoundMode::CAST_RINT);
+#else
       {
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
         shape.shape[3] = local_rows;
@@ -1520,6 +1622,7 @@ AICORE inline void PublishGatedQKTile(
       TMUL(qk_fp32, qk_fp32, coefficients);
       pipe_barrier(PIPE_V);
       TCVT(qk_bf16, qk_fp32, pto::RoundMode::CAST_NONE);
+#endif
 
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -1592,7 +1695,11 @@ AICORE inline void ConsumeQKVTile(
     int32_t row_gate_addr, int32_t qkv_ready_flag,
     int32_t qkv_mailbox_free_flag,
     int32_t qkv_bottom_ready_flag = -1,
-    int32_t qkv_bottom_tail_ready_flag = -1)
+    int32_t qkv_bottom_tail_ready_flag = -1
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    , bool qs_prefetched = false
+#endif
+    )
 {
 #if defined(__DAV_C220_VEC__)
   constexpr int32_t HalfChunk = ChunkSize / 2;
@@ -1613,6 +1720,43 @@ AICORE inline void ConsumeQKVTile(
     UbND<float, 1, HalfChunk> g_rows;
     TASSIGN(g_rows, row_gate_addr);
 
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    UbND<float, HalfChunk, HiddenSize> qs_fp32;
+    TASSIGN(qs_fp32, QSUbAddr);
+    if (!qs_prefetched) {
+      __gm__ float *qs_source =
+          reinterpret_cast<__gm__ float *>(precomputed_qs_handle) +
+          (chunk_idx * num_heads + head_idx) *
+              static_cast<int64_t>(HiddenSize) * HiddenSize;
+      LoadFp32RowsFast<HiddenSize>(
+          static_cast<uint64_t>(QSUbAddr),
+          qs_source + static_cast<int64_t>(vec_id) * HalfChunk * HiddenSize,
+          local_rows);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    }
+    UbDN<float, HalfChunk, 1> row_gates_col;
+    TASSIGN(row_gates_col, row_gate_addr);
+    pipe_barrier(PIPE_V);
+    UbND<float, HalfChunk, 8> row_gate_blocks;
+    TASSIGN(row_gate_blocks, CoeffUbAddr);
+    TROWEXPAND(row_gate_blocks, row_gates_col);
+    if (qs_prefetched) {
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    } else {
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    }
+    if (local_rows != HalfChunk) {
+      UbND<float, HalfChunk, HiddenSize, HalfChunk, HiddenSize, PadValue::Zero>
+          qs_padded;
+      TASSIGN(qs_padded, QSUbAddr);
+      UbND<float, HalfChunk, HiddenSize, DYNAMIC, DYNAMIC, PadValue::Zero>
+          qs_live(local_rows, HiddenSize);
+      TASSIGN(qs_live, QSUbAddr);
+      TFILLPAD_INPLACE(qs_padded, qs_live);
+    }
+    pipe_barrier(PIPE_V);
+    TROWEXPANDMUL(qs_fp32, qs_fp32, row_gate_blocks);
+#else
     UbND<ComputeT, HalfChunk, HiddenSize,
          HalfChunk, HiddenSize, PadValue::Zero>
         qs_bf16;
@@ -1681,6 +1825,7 @@ AICORE inline void ConsumeQKVTile(
     TROWEXPAND(expanded_gates, row_gates_col);
     pipe_barrier(PIPE_V);
     TMUL(qs_fp32, qs_fp32, expanded_gates);
+#endif
 #endif
 
 #ifdef MEGA_CHUNK_GDN_A5_GROUP_QK_DIRECTED_SYNC
@@ -1765,6 +1910,31 @@ AICORE inline void ConsumeQKVTile(
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
     } else {
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      LoadFp32RowsFast<HiddenSize>(
+          static_cast<uint64_t>(OUbAddr),
+          reinterpret_cast<__gm__ float *>(qkv_mailbox) +
+              core_id * static_cast<int64_t>(ChunkSize) * HiddenSize +
+              static_cast<int64_t>(vec_id) * HalfChunk * HiddenSize,
+          local_rows);
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      if (qkv_mailbox_free_flag >= 0) {
+        ffts_cross_core_sync(
+            PIPE_MTE2,
+            1 | (2 << 4) | (qkv_mailbox_free_flag << 8));
+      }
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      if (local_rows != HalfChunk) {
+        UbND<float, HalfChunk, HiddenSize, HalfChunk, HiddenSize, PadValue::Zero>
+            qkv_padded;
+        TASSIGN(qkv_padded, OUbAddr);
+        UbND<float, HalfChunk, HiddenSize, DYNAMIC, DYNAMIC, PadValue::Zero>
+            qkv_live(local_rows, HiddenSize);
+        TASSIGN(qkv_live, OUbAddr);
+        TFILLPAD_INPLACE(qkv_padded, qkv_live);
+        pipe_barrier(PIPE_V);
+      }
+#else
       {
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
         shape.shape[3] = local_rows;
@@ -1799,11 +1969,16 @@ AICORE inline void ConsumeQKVTile(
 #endif
       }
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#endif
     }
 
     UbND<float, HalfChunk, HiddenSize> output_fp32;
     TASSIGN(output_fp32, OUbAddr);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    pipe_barrier(PIPE_V);
+#else
     TCVT(output_fp32, qkv_bf16, pto::RoundMode::CAST_NONE);
+#endif
     TADD(output_fp32, qs_fp32, output_fp32);
 
     const int64_t output_offset =
@@ -2204,10 +2379,18 @@ AICORE void GDN_CHUNK_O_KERNEL(
 #endif
 
       int64_t chunk_global_idx = seq_idx * chunks_per_seq + ci;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      int64_t s_offset =
+          (chunk_global_idx * H + head_idx) *
+          static_cast<int64_t>(HiddenSize) *
+          static_cast<int64_t>(HiddenSize) *
+          static_cast<int64_t>(sizeof(float) / sizeof(ComputeT));
+#else
       int64_t s_offset =
           (chunk_global_idx * H + head_idx) *
           static_cast<int64_t>(HiddenSize) *
           static_cast<int64_t>(HiddenSize);
+#endif
 
       // ── Load Q [valid_rows × D] from GM → L1 ────────────────────────
       // GlobalTensor describes the GM layout with BSND strides.
@@ -2291,16 +2474,21 @@ AICORE void GDN_CHUNK_O_KERNEL(
         set_flag(PIPE_M, PIPE_FIX, _we); wait_flag(PIPE_M, PIPE_FIX, _we);
       }
 
-      // ── Store QK [C × C] from L0C → GM workspace (FP32→ComputeT cast) ───
-      // TSTORE on TileAcc triggers MTE3 DMA with implicit type conversion.
+      // ── Store QK [C × C] from L0C → GM workspace ───
       {
         TileAcc<float, ChunkSize, ChunkSize, DYNAMIC, DYNAMIC> _l0(ChunkSize, ChunkSize);
         TASSIGN(_l0, 0);
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
         _gs.shape[3] = ChunkSize; _gs.shape[4] = ChunkSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, ChunkSize, 1>> _gm(
+            reinterpret_cast<__gm__ float *>(workspace_qk_handle) +
+                static_cast<int64_t>(cid) * WsQKSize, _gs);
+#else
         GlobalTensor<ComputeT, decltype(_gs), pto::Stride<1, 1, 1, ChunkSize, 1>> _gm(
             workspace_qk_handle +
                 static_cast<int64_t>(cid) * WsQKSize, _gs);
+#endif
         TSTORE(_gm, _l0);
       }
 
@@ -2310,9 +2498,15 @@ AICORE void GDN_CHUNK_O_KERNEL(
         TASSIGN(_l0, SecondL0CAddr);
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
         _gs.shape[3] = ChunkSize; _gs.shape[4] = HiddenSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
+            reinterpret_cast<__gm__ float *>(workspace_qs_qkv_handle) +
+                static_cast<int64_t>(cid) * WsQSSize, _gs);
+#else
         GlobalTensor<ComputeT, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
             workspace_qs_qkv_handle +
                 static_cast<int64_t>(cid) * WsQSSize, _gs);
+#endif
         TSTORE(_gm, _l0);
       }
 
@@ -2401,9 +2595,15 @@ AICORE void GDN_CHUNK_O_KERNEL(
         TASSIGN(_l0, 0);
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
         _gs.shape[3] = ChunkSize; _gs.shape[4] = HiddenSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
+            reinterpret_cast<__gm__ float *>(workspace_qs_qkv_handle) +
+                static_cast<int64_t>(cid) * WsQSSize, _gs);
+#else
         GlobalTensor<ComputeT, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
             workspace_qs_qkv_handle +
                 static_cast<int64_t>(cid) * WsQSSize, _gs);
+#endif
         TSTORE(_gm, _l0);
       }
 
@@ -2802,8 +3002,12 @@ AICORE void GDN_CHUNK_O_KERNEL(
       __gm__ ComputeT *qk_mailbox =
           slot == 0
               ? workspace_qk_handle
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              : workspace_ping_qk_handle;
+#else
               : workspace_ping_qk_handle +
                     static_cast<int64_t>(block_num) * WsQKSize;
+#endif
       __gm__ ComputeT *qkv_mailbox =
           slot == 0 ? workspace_qs_qkv_handle
                     : workspace_ping_qs_qkv_handle;
@@ -2854,8 +3058,12 @@ AICORE void GDN_CHUNK_O_KERNEL(
         __gm__ ComputeT *next_qk_mailbox =
             next_slot == 0
                 ? workspace_qk_handle
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                : workspace_ping_qk_handle;
+#else
                 : workspace_ping_qk_handle +
                       static_cast<int64_t>(block_num) * WsQKSize;
+#endif
 
         if (!decouple_qk_h_ready) {
           WaitHoChunkReady<ChunkSize>(
@@ -2926,8 +3134,12 @@ AICORE void GDN_CHUNK_O_KERNEL(
             __gm__ ComputeT *qk_mailbox =
                 mailbox_slot == 0
                     ? workspace_qk_handle
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                    : workspace_ping_qk_handle;
+#else
                     : workspace_ping_qk_handle +
                           static_cast<int64_t>(block_num) * WsQKSize;
+#endif
             __gm__ ComputeT *qs_qkv_mailbox =
                 mailbox_slot == 0
                     ? workspace_qs_qkv_handle
@@ -3001,10 +3213,18 @@ AICORE void GDN_CHUNK_O_KERNEL(
                  static_cast<int64_t>(head_idx)) *
                 static_cast<int64_t>(HiddenSize);
 #endif
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            int64_t s_offset =
+                (chunk_global_idx * H + head_idx) *
+                static_cast<int64_t>(HiddenSize) *
+                static_cast<int64_t>(HiddenSize) *
+                static_cast<int64_t>(sizeof(float) / sizeof(ComputeT));
+#else
             int64_t s_offset =
                 (chunk_global_idx * H + head_idx) *
                 static_cast<int64_t>(HiddenSize) *
                 static_cast<int64_t>(HiddenSize);
+#endif
 
             // Load Q
             {
@@ -3075,9 +3295,15 @@ AICORE void GDN_CHUNK_O_KERNEL(
               TASSIGN(_l0, 0);
               Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
               _gs.shape[3] = ChunkSize; _gs.shape[4] = ChunkSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, ChunkSize, 1>> _gm(
+                  reinterpret_cast<__gm__ float *>(qk_mailbox) +
+                      static_cast<int64_t>(cid) * WsQKSize, _gs);
+#else
               GlobalTensor<ComputeT, decltype(_gs), pto::Stride<1, 1, 1, ChunkSize, 1>> _gm(
                   qk_mailbox +
                       static_cast<int64_t>(cid) * WsQKSize, _gs);
+#endif
               TSTORE(_gm, _l0);
             }
 
@@ -3088,9 +3314,15 @@ AICORE void GDN_CHUNK_O_KERNEL(
               TASSIGN(_l0, SecondL0CAddr);
               Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
               _gs.shape[3] = ChunkSize; _gs.shape[4] = HiddenSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
+                  reinterpret_cast<__gm__ float *>(qs_qkv_mailbox) +
+                      static_cast<int64_t>(cid) * WsQSSize, _gs);
+#else
               GlobalTensor<ComputeT, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
                   qs_qkv_mailbox +
                       static_cast<int64_t>(cid) * WsQSSize, _gs);
+#endif
               TSTORE(_gm, _l0);
             }
 
@@ -3180,9 +3412,15 @@ AICORE void GDN_CHUNK_O_KERNEL(
               TASSIGN(_l0, 0);
               Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
               _gs.shape[3] = ChunkSize; _gs.shape[4] = HiddenSize;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
+                  reinterpret_cast<__gm__ float *>(qs_qkv_mailbox) +
+                      static_cast<int64_t>(cid) * WsQSSize, _gs);
+#else
               GlobalTensor<ComputeT, decltype(_gs), pto::Stride<1, 1, 1, HiddenSize, 1>> _gm(
                   qs_qkv_mailbox +
                       static_cast<int64_t>(cid) * WsQSSize, _gs);
+#endif
               TSTORE(_gm, _l0);
             }
 
@@ -3370,6 +3608,25 @@ AICORE void GDN_CHUNK_O_KERNEL(
       }
 
       // ── Load QK [C/2 × C] from workspace → UB ───────────────────────
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      LoadFp32RowsFast<ChunkSize>(
+          static_cast<uint64_t>(QKUbAddr),
+          reinterpret_cast<__gm__ float *>(workspace_qk_handle) +
+              static_cast<int64_t>(cid) * WsQKSize +
+              static_cast<int64_t>(vid) * HalfChunk * ChunkSize,
+          local_rows);
+
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      if (local_rows != HalfChunk) {
+        UbND<float, HalfChunk, ChunkSize, HalfChunk, ChunkSize, PadValue::Zero> _pd;
+        TASSIGN(_pd, QKUbAddr);
+        UbND<float, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC, PadValue::Zero> _lv(local_rows, ChunkSize);
+        TASSIGN(_lv, QKUbAddr);
+        TFILLPAD_INPLACE(_pd, _lv);
+        pipe_barrier(PIPE_V);
+      }
+#else
       {
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
         _gs.shape[3] = local_rows; _gs.shape[4] = ChunkSize;
@@ -3388,11 +3645,20 @@ AICORE void GDN_CHUNK_O_KERNEL(
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       TCVT(qk_ub, qk_ub_half, pto::RoundMode::CAST_NONE);
+#endif
 
       set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 
       // ── Load QS [C/2 × D] from workspace → UB ───────────────────────
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      LoadFp32RowsFast<HiddenSize>(
+          static_cast<uint64_t>(QSUbAddr),
+          reinterpret_cast<__gm__ float *>(workspace_qs_qkv_handle) +
+              static_cast<int64_t>(cid) * WsQSSize +
+              static_cast<int64_t>(vid) * HalfChunk * HiddenSize,
+          local_rows);
+#else
       {
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
         _gs.shape[3] = local_rows; _gs.shape[4] = HiddenSize;
@@ -3407,10 +3673,16 @@ AICORE void GDN_CHUNK_O_KERNEL(
           TFILLPAD_INPLACE(qs_ub_half, _ld);
         }
       }
+#endif
 
       // ── Apply gating: QK_gated = QK * exp(d*mask)*mask
       TMUL(qk_ub, qk_ub, coeff_ub);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      pipe_barrier(PIPE_V);
+      TCVT(qk_ub_half, qk_ub, pto::RoundMode::CAST_RINT);
+#else
       TCVT(qk_ub_half, qk_ub, pto::RoundMode::CAST_NONE);
+#endif
 
       // ── Store QK_gated [C/2 × C] → workspace for Cube's GEMM 3 ─────
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -3430,14 +3702,20 @@ AICORE void GDN_CHUNK_O_KERNEL(
       ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (1 << 8));
 
       // ── Scale QS by exp(g): QS_gated = QS * exp(g_row) ──────────────
-      // ── Scale QS by exp(g): inter-chunk state contribution ────────────
-      // numpy: QS_scaled = QS * np.exp(g_row)[:, None]   (broadcast across D columns)
-      // TROWEXPAND broadcasts the scalar exp(g[i]) for each row i across all D columns,
-      // then TMUL applies it element-wise. This gates how much the accumulated state
-      // contributes to each token's output.
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      if (local_rows != HalfChunk) {
+        UbND<float, HalfChunk, HiddenSize, HalfChunk, HiddenSize, PadValue::Zero> _pd;
+        TASSIGN(_pd, QSUbAddr);
+        UbND<float, HalfChunk, HiddenSize, DYNAMIC, DYNAMIC, PadValue::Zero> _lv(local_rows, HiddenSize);
+        TASSIGN(_lv, QSUbAddr);
+        TFILLPAD_INPLACE(_pd, _lv);
+        pipe_barrier(PIPE_V);
+      }
+#else
       TCVT(qs_ub, qs_ub_half, pto::RoundMode::CAST_NONE);
+#endif
       UbDN<float, HalfChunk, 1> g_v_col2;
       TASSIGN(g_v_col2, GvUbAddr);
 #if defined(PTO_NPU_ARCH_A2A3)
@@ -3459,6 +3737,26 @@ AICORE void GDN_CHUNK_O_KERNEL(
       wait_flag_dev(2);
 
       // ── Load QKV [C/2 × D] from workspace → UB ──────────────────────
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      LoadFp32RowsFast<HiddenSize>(
+          static_cast<uint64_t>(OUbAddr),
+          reinterpret_cast<__gm__ float *>(workspace_qs_qkv_handle) +
+              static_cast<int64_t>(cid) * WsQSSize +
+              static_cast<int64_t>(vid) * HalfChunk * HiddenSize,
+          local_rows);
+
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      if (local_rows != HalfChunk) {
+        UbND<float, HalfChunk, HiddenSize, HalfChunk, HiddenSize, PadValue::Zero> _pd;
+        TASSIGN(_pd, OUbAddr);
+        UbND<float, HalfChunk, HiddenSize, DYNAMIC, DYNAMIC, PadValue::Zero> _lv(local_rows, HiddenSize);
+        TASSIGN(_lv, OUbAddr);
+        TFILLPAD_INPLACE(_pd, _lv);
+      }
+      pipe_barrier(PIPE_V);
+      TADD(o_ub, qs_ub, o_ub);
+#else
       {
         Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
         _gs.shape[3] = local_rows; _gs.shape[4] = HiddenSize;
@@ -3478,12 +3776,9 @@ AICORE void GDN_CHUNK_O_KERNEL(
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
       // ── Combine: O = QS_gated + QKV ─────────────────────────────────
-      // ── Final output: O = QKV + QS_scaled ─────────────────────────────
-      // numpy: O = (QK_gated @ V) + (Q @ S) * exp(g)[:, None]
-      //       = intra_chunk_attention + inter_chunk_state_contribution
-      // TCVT ComputeT→float for QKV, then add the state contribution.
       TCVT(o_ub, o_ub_half, pto::RoundMode::CAST_NONE);
       TADD(o_ub, qs_ub, o_ub);
+#endif
 
       int64_t o_offset =
           (chunk_token_start * static_cast<int64_t>(H) +
@@ -3619,6 +3914,19 @@ AICORE void GDN_CHUNK_O_KERNEL(
                              : workspace_ping_qs_qkv_handle);
         const int32_t row_gate_addr =
             slot == 0 ? GateSlot0Addr : GateSlot1Addr;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        const bool can_prefetch_qs =
+            (local_rows > 0 && h_o_ready_handle == nullptr);
+        const bool prefetch_in_lane0 = can_prefetch_qs && (group_lane == 0);
+        const bool prefetch_in_next =
+            can_prefetch_qs && (group_lane > 0) && (group_lane + 1 < GROUP);
+        const bool qs_prefetched = prefetch_in_lane0 || prefetch_in_next;
+        __gm__ float *cur_qs_gm =
+            reinterpret_cast<__gm__ float *>(S_handle) +
+            (global_chunk_idx * H + head_idx) *
+                static_cast<int64_t>(HiddenSize) * HiddenSize +
+            static_cast<int64_t>(vid) * HalfChunk * HiddenSize;
+#endif
 
         if (group_lane == 0) {
           PublishGatedQKTile<HiddenSize, ChunkSize
@@ -3631,7 +3939,11 @@ AICORE void GDN_CHUNK_O_KERNEL(
               total_tokens, chunk_token_start, head_idx, valid_rows,
               local_rows, static_cast<int32_t>(vid), row_gate_addr,
               1u, 0u, GroupFlowFlag, GroupFlowFlag,
-              GatedSlot0ReadyFlag, -1);
+              GatedSlot0ReadyFlag, -1
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              , -1, prefetch_in_lane0 ? cur_qs_gm : nullptr, local_rows
+#endif
+          );
         }
 
         const int32_t next_lane = group_lane + 1;
@@ -3672,7 +3984,11 @@ AICORE void GDN_CHUNK_O_KERNEL(
 #endif
                   : (next_slot == 0 ? GatedSlot0ReadyFlag
                                     : GatedSlot1ReadyFlag),
-              -1);
+              -1
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              , -1, prefetch_in_next ? cur_qs_gm : nullptr, local_rows
+#endif
+          );
         }
 
         // Only signal GroupFlowFlag when Cube waits on it (group_lane >= 2 && !inplace_lane2).
@@ -3697,7 +4013,11 @@ AICORE void GDN_CHUNK_O_KERNEL(
 #else
             release_group_flow ? GatedBottomReadyFlag : -1,
 #endif
-            -1);
+            -1
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            , -1, qs_prefetched
+#endif
+        );
         produced_output = true;
       }
       ++group_owned_idx;
@@ -3750,8 +4070,12 @@ AICORE void GDN_CHUNK_O_KERNEL(
       __gm__ ComputeT *qk_mailbox =
           slot == 0
               ? workspace_qk_handle
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              : workspace_ping_qk_handle;
+#else
               : workspace_ping_qk_handle +
                     static_cast<int64_t>(block_num) * WsQKSize;
+#endif
       __gm__ ComputeT *qkv_mailbox =
           slot == 0 ? workspace_qs_qkv_handle
                     : workspace_ping_qs_qkv_handle;
@@ -3760,6 +4084,13 @@ AICORE void GDN_CHUNK_O_KERNEL(
                     : workspace_ping_qk_gated_handle;
       const int32_t row_gate_addr =
           slot == 0 ? GateSlot0Addr : GateSlot1Addr;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      bool qs_prefetched = false;
+      __gm__ float *cur_qs_gm =
+          reinterpret_cast<__gm__ float *>(S_handle) +
+          (ci * H + head_idx) * static_cast<int64_t>(HiddenSize) * HiddenSize +
+          static_cast<int64_t>(vid) * HalfChunk * HiddenSize;
+#endif
 
       if (!current_gating_published) {
         // Cube only waits on flag 6+slot when this core reuses the same slot
@@ -3775,12 +4106,19 @@ AICORE void GDN_CHUNK_O_KERNEL(
                            h_o_tail_owner_shift) < h_o_total_items
                 ? 1u
                 : 0u;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        qs_prefetched = (local_rows > 0 && h_o_ready_handle == nullptr);
+#endif
         PublishGatedQKTile<HiddenSize, ChunkSize>(
             G_handle, qk_mailbox, gated_mailbox,
             static_cast<int64_t>(cid), total_tokens,
             chunk_token_start, head_idx, valid_rows, local_rows,
             static_cast<int32_t>(vid), row_gate_addr, 1u, release_current_qk,
-            slot, 6 + slot, 2 + slot);
+            slot, 6 + slot, 2 + slot
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            , -1, -1, qs_prefetched ? cur_qs_gm : nullptr, local_rows
+#endif
+        );
       }
 
       const int64_t next_item = GetHoOwnedItem(
@@ -3812,8 +4150,12 @@ AICORE void GDN_CHUNK_O_KERNEL(
         __gm__ ComputeT *next_qk_mailbox =
             next_slot == 0
                 ? workspace_qk_handle
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                : workspace_ping_qk_handle;
+#else
                 : workspace_ping_qk_handle +
                       static_cast<int64_t>(block_num) * WsQKSize;
+#endif
         __gm__ ComputeT *next_gated_mailbox =
             next_slot == 0 ? workspace_qk_gated_handle
                            : workspace_ping_qk_gated_handle;
@@ -3829,6 +4171,14 @@ AICORE void GDN_CHUNK_O_KERNEL(
                            h_o_tail_owner_shift) < h_o_total_items
                 ? 1u
                 : 0u;
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        const bool prefetch_in_next =
+            (!qs_prefetched && local_rows > 0 && next_local_rows > 0 &&
+             h_o_ready_handle == nullptr);
+        if (prefetch_in_next) {
+          qs_prefetched = true;
+        }
+#endif
 
         PublishGatedQKTile<HiddenSize, ChunkSize>(
             G_handle, next_qk_mailbox, next_gated_mailbox,
@@ -3836,14 +4186,22 @@ AICORE void GDN_CHUNK_O_KERNEL(
             next_chunk_token_start, next_head_idx,
             next_valid_rows, next_local_rows,
             static_cast<int32_t>(vid), next_row_gate_addr,
-            1u, release_next_qk, next_slot, 6 + next_slot, 2 + next_slot);
+            1u, release_next_qk, next_slot, 6 + next_slot, 2 + next_slot
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            , -1, -1, prefetch_in_next ? cur_qs_gm : nullptr, local_rows
+#endif
+        );
       }
 
       ConsumeQKVTile<HiddenSize, ChunkSize, FuseGatedRmsNorm>(
           S_handle, qkv_mailbox, O_handle, z_handle,
           static_cast<int64_t>(cid), ci, chunk_token_start,
           head_idx, H, valid_rows, local_rows,
-          static_cast<int32_t>(vid), row_gate_addr, 4 + slot, -1);
+          static_cast<int32_t>(vid), row_gate_addr, 4 + slot, -1
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+          , -1, -1, qs_prefetched
+#endif
+      );
 
       current_item = next_item;
       current_gating_published = next_item < h_o_total_items;
@@ -3882,8 +4240,12 @@ AICORE void GDN_CHUNK_O_KERNEL(
             __gm__ ComputeT *qk_mailbox =
                 mailbox_slot == 0
                     ? workspace_qk_handle
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                    : workspace_ping_qk_handle;
+#else
                     : workspace_ping_qk_handle +
                           static_cast<int64_t>(block_num) * WsQKSize;
+#endif
             __gm__ ComputeT *qs_qkv_mailbox =
                 mailbox_slot == 0
                     ? workspace_qs_qkv_handle
@@ -3977,6 +4339,25 @@ AICORE void GDN_CHUNK_O_KERNEL(
                   1 | (2 << 4) | (mailbox_free_flag << 8));
             } else {
               // Load QK from workspace
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              LoadFp32RowsFast<ChunkSize>(
+                  static_cast<uint64_t>(QKUbAddr),
+                  reinterpret_cast<__gm__ float *>(qk_mailbox) +
+                      static_cast<int64_t>(cid) * WsQKSize +
+                      static_cast<int64_t>(vid) * HalfChunk * ChunkSize,
+                  local_rows);
+
+              set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+              wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+              if (local_rows != HalfChunk) {
+                UbND<float, HalfChunk, ChunkSize, HalfChunk, ChunkSize, PadValue::Zero> _pd;
+                TASSIGN(_pd, QKUbAddr);
+                UbND<float, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC, PadValue::Zero> _lv(local_rows, ChunkSize);
+                TASSIGN(_lv, QKUbAddr);
+                TFILLPAD_INPLACE(_pd, _lv);
+                pipe_barrier(PIPE_V);
+              }
+#else
               {
                 Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
                 _gs.shape[3] = local_rows; _gs.shape[4] = ChunkSize;
@@ -3995,12 +4376,27 @@ AICORE void GDN_CHUNK_O_KERNEL(
               set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
               wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
               TCVT(qk_ub, qk_ub_half, pto::RoundMode::CAST_NONE);
+#endif
 
               set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
               wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 
               // Load QS from workspace
               {
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                __gm__ float *qs_source =
+                    use_precomputed_qs
+                        ? (reinterpret_cast<__gm__ float *>(S_handle) +
+                           (chunk_global_idx * H + head_idx) *
+                               static_cast<int64_t>(HiddenSize) * HiddenSize)
+                        : (reinterpret_cast<__gm__ float *>(qs_qkv_mailbox) +
+                           static_cast<int64_t>(cid) * WsQSSize);
+                LoadFp32RowsFast<HiddenSize>(
+                    static_cast<uint64_t>(QSUbAddr),
+                    qs_source +
+                        static_cast<int64_t>(vid) * HalfChunk * HiddenSize,
+                    local_rows);
+#else
                 Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
                 _gs.shape[3] = local_rows; _gs.shape[4] = HiddenSize;
                 __gm__ ComputeT *qs_source =
@@ -4039,10 +4435,16 @@ AICORE void GDN_CHUNK_O_KERNEL(
                 if (local_rows != HalfChunk) {
                   TFILLPAD_INPLACE(qs_ub_half, _ld);
                 }
+#endif
               }
 
               TMUL(qk_ub, qk_ub, coeff_ub);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              pipe_barrier(PIPE_V);
+              TCVT(qk_ub_half, qk_ub, pto::RoundMode::CAST_RINT);  // float→ComputeT (IEEE RNE)
+#else
               TCVT(qk_ub_half, qk_ub, pto::RoundMode::CAST_NONE);  // float→ComputeT for GM store
+#endif
 
               // Store QK_gated → workspace
               set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -4067,7 +4469,18 @@ AICORE void GDN_CHUNK_O_KERNEL(
               // (same inter-chunk state scaling as fixed-length path)
               set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
               wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              if (local_rows != HalfChunk) {
+                UbND<float, HalfChunk, HiddenSize, HalfChunk, HiddenSize, PadValue::Zero> _pd;
+                TASSIGN(_pd, QSUbAddr);
+                UbND<float, HalfChunk, HiddenSize, DYNAMIC, DYNAMIC, PadValue::Zero> _lv(local_rows, HiddenSize);
+                TASSIGN(_lv, QSUbAddr);
+                TFILLPAD_INPLACE(_pd, _lv);
+                pipe_barrier(PIPE_V);
+              }
+#else
               TCVT(qs_ub, qs_ub_half, pto::RoundMode::CAST_NONE);  // ComputeT→float for Vec math
+#endif
 
               UbDN<float, HalfChunk, 1> g_v_col2_v;
               TASSIGN(g_v_col2_v, GvUbAddr);
@@ -4089,6 +4502,26 @@ AICORE void GDN_CHUNK_O_KERNEL(
               wait_flag_dev(qkv_ready_flag);
 
               // Load QKV from workspace
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              LoadFp32RowsFast<HiddenSize>(
+                  static_cast<uint64_t>(OUbAddr),
+                  reinterpret_cast<__gm__ float *>(qs_qkv_mailbox) +
+                      static_cast<int64_t>(cid) * WsQSSize +
+                      static_cast<int64_t>(vid) * HalfChunk * HiddenSize,
+                  local_rows);
+
+              set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+              wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+              if (local_rows != HalfChunk) {
+                UbND<float, HalfChunk, HiddenSize, HalfChunk, HiddenSize, PadValue::Zero> _pd;
+                TASSIGN(_pd, OUbAddr);
+                UbND<float, HalfChunk, HiddenSize, DYNAMIC, DYNAMIC, PadValue::Zero> _lv(local_rows, HiddenSize);
+                TASSIGN(_lv, OUbAddr);
+                TFILLPAD_INPLACE(_pd, _lv);
+              }
+              pipe_barrier(PIPE_V);
+              TADD(o_ub, qs_ub, o_ub);
+#else
               {
                 Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
                 _gs.shape[3] = local_rows; _gs.shape[4] = HiddenSize;
@@ -4110,6 +4543,7 @@ AICORE void GDN_CHUNK_O_KERNEL(
               // O = QS_gated + QKV  (final output: intra-chunk attention + inter-chunk state)
               TCVT(o_ub, o_ub_half, pto::RoundMode::CAST_NONE);
               TADD(o_ub, qs_ub, o_ub);
+#endif
 
               int64_t o_offset =
                   (chunk_token_start * static_cast<int64_t>(H) +

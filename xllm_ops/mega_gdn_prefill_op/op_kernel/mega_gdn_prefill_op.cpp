@@ -182,11 +182,27 @@ struct MegaGdnPrefillOpKernelTilingData {
 #define MEGA_CHUNK_GDN_A5_PACKED_WUV
 #define MEGA_CHUNK_GDN_H_WS_6_TILES
 #define MEGA_CHUNK_GDN_PACKED_A
+#define MEGA_CHUNK_GDN_A2A3_FP32_WS
+#define MEGA_CHUNK_GDN_A2A3_FP32_OWS
 #endif
-// The included helpers keep the public BF16 boundary and cast into FP16 on
-// A2/A3.
+// Primary path on A2/A3 uses full-speed 10-bit FP16 (half) compute with FP32
+// chunk_h state and FP32 Fixpipe mailboxes in chunk_h/chunk_o. An automatic
+// BF16 safe-range fallback (qwen35_e2e_pto_bf16) handles extreme-range inputs.
 #include "../../mega_chunk_gdn/op_kernel/mega_chunk_gdn.cpp"
+#ifdef BSND_OFFSET
+#undef BSND_OFFSET
+#endif
 #if defined(GDN_PREFILL_ARCH_A2A3)
+#undef MEGA_CHUNK_GDN_HELPER_NAMESPACE
+#undef GDN_COMPUTE_DTYPE
+#define GDN_COMPUTE_DTYPE bfloat16_t
+#define MEGA_CHUNK_GDN_HELPER_NAMESPACE qwen35_e2e_pto_bf16
+#include "../../mega_chunk_gdn/op_kernel/mega_chunk_gdn.cpp"
+#ifdef BSND_OFFSET
+#undef BSND_OFFSET
+#endif
+#undef MEGA_CHUNK_GDN_A2A3_FP32_OWS
+#undef MEGA_CHUNK_GDN_A2A3_FP32_WS
 #undef MEGA_CHUNK_GDN_PACKED_A
 #undef MEGA_CHUNK_GDN_H_WS_6_TILES
 #undef MEGA_CHUNK_GDN_A5_PACKED_WUV
@@ -248,6 +264,65 @@ AICORE inline uint64_t AlignWorkspace(uint64_t bytes)
 {
     return (bytes + kAlignBytes - 1) / kAlignBytes * kAlignBytes;
 }
+
+#if defined(__CCE_AICORE__) && defined(GDN_PREFILL_ARCH_A2A3)
+__aicore__ __attribute__((noinline)) void RunBf16FallbackFrontend(
+    GM_ADDR win_mixed_qkv_ptr, GM_ADDR conv_weight_ptr,
+    GM_ADDR win_conv_in_ptr, GM_ADDR conv_state_out_ptr,
+    GM_ADDR win_conv_ri_ptr, GM_ADDR conv_state_write_indices_ptr,
+    GM_ADDR win_cu_ptr, GM_ADDR packed_qkv_compute_ptr,
+    GM_ADDR compact_conv_state_snapshot_ptr,
+    const GdnPrefillFrontendTilingData &frontend_tiling,
+    uint32_t batch_size, uint32_t conv_state_len,
+    GM_ADDR win_a_ptr, GM_ADDR win_b_ptr, GM_ADDR a_log_ptr,
+    GM_ADDR dt_bias_ptr, GM_ADDR g_ptr, GM_ADDR beta_compute_ptr,
+    int64_t win_tokens, int32_t num_heads, int32_t vector_task_count,
+    bool round_g_to_bf16, GM_ADDR minus_identity_ptr,
+    GM_ADDR minus_identity_compute_ptr, bool &minus_id_is_bf16)
+{
+    gdn_prefill_frontend::RunConv<bfloat16_t>(
+        win_mixed_qkv_ptr, conv_weight_ptr, win_conv_in_ptr, conv_state_out_ptr,
+        win_conv_ri_ptr, conv_state_write_indices_ptr,
+        win_cu_ptr, packed_qkv_compute_ptr,
+        compact_conv_state_snapshot_ptr, frontend_tiling,
+        batch_size, conv_state_len,
+        nullptr, true);
+    gdn_prefill_frontend::PrepareGate<bfloat16_t>(
+        win_a_ptr, win_b_ptr, a_log_ptr, dt_bias_ptr, g_ptr, beta_compute_ptr,
+        win_tokens, num_heads, vector_task_count, round_g_to_bf16);
+    if (!minus_id_is_bf16) {
+        qwen35_e2e_pto_bf16::mega_prepare_solve_constants<
+            bfloat16_t, bfloat16_t>(
+            reinterpret_cast<__gm__ bfloat16_t *>(minus_identity_ptr),
+            reinterpret_cast<__gm__ bfloat16_t *>(minus_identity_compute_ptr),
+            static_cast<int64_t>(kChunkSize * kChunkSize));
+        minus_id_is_bf16 = true;
+    }
+#if defined(__DAV_C220_VEC__)
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+#endif
+    qwen35_e2e_pto::SyncAllImpl<false>();
+}
+
+__aicore__ __attribute__((noinline)) void RestoreFp16SolveConstants(
+    GM_ADDR minus_identity_ptr, GM_ADDR minus_identity_compute_ptr,
+    bool &minus_id_is_bf16)
+{
+    qwen35_e2e_pto::mega_prepare_solve_constants<
+        bfloat16_t, GDN_PREFILL_COMPUTE_DTYPE>(
+        reinterpret_cast<__gm__ bfloat16_t *>(minus_identity_ptr),
+        reinterpret_cast<__gm__ GDN_PREFILL_COMPUTE_DTYPE *>(
+            minus_identity_compute_ptr),
+        static_cast<int64_t>(kChunkSize * kChunkSize));
+    minus_id_is_bf16 = false;
+#if defined(__DAV_C220_VEC__)
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+#endif
+    qwen35_e2e_pto::SyncAllImpl<false>();
+}
+#endif
 }  // namespace
 
 extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
@@ -320,7 +395,13 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         static_cast<uint64_t>(batch_size) * tiling_data.conv_state_len *
         tiling_data.conv_dim * kDtypeBytes;
     const uint64_t token_mat_bytes = eff_tokens * heads * kChunkSize * kDtypeBytes;
+#if defined(GDN_PREFILL_ARCH_A2A3)
+    // 64 KiB per (chunk, head) slot: BF16 S_i in first 32 KiB, overwritten
+    // in-place by FP32 precomputed Q@S (64 KiB) during chunk_h.
+    const uint64_t s_mat_bytes = eff_matrices * kHeadDim * kHeadDim * kFloatBytes;
+#else
     const uint64_t s_mat_bytes = eff_matrices * kHeadDim * kHeadDim * kDtypeBytes;
+#endif
     GM_ADDR slot_a_matrix_ptr = user_workspace + offset;
     offset += AlignWorkspace(
         conv_snap_bytes > token_mat_bytes ? conv_snap_bytes : token_mat_bytes);
@@ -338,6 +419,41 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
     offset += AlignWorkspace(eff_tokens * heads * kHeadDim * kDtypeBytes);
 
     const uint64_t tile_bytes = kChunkSize * kChunkSize * kDtypeBytes;
+#if defined(GDN_PREFILL_ARCH_A2A3)
+    const uint64_t fp32_tile_bytes = kChunkSize * kChunkSize * kFloatBytes;
+    // KKT (2 BF16 tiles = 1 FP32 ping QK tile), WY a1 (= 1 FP32 ping QKV tile),
+    // WY a2 (= 1 BF16 ping QK_gated tile): 163,840 B/blk.
+    GM_ADDR kkt_workspace_ptr = user_workspace + offset;
+    GM_ADDR wy_workspace_a1_ptr =
+        kkt_workspace_ptr + static_cast<uint64_t>(block_dim) * 2 * tile_bytes;
+    GM_ADDR wy_workspace_a2_ptr =
+        wy_workspace_a1_ptr + static_cast<uint64_t>(block_dim) * fp32_tile_bytes;
+    offset += AlignWorkspace(
+        static_cast<uint64_t>(block_dim) *
+        (2 * tile_bytes + fp32_tile_bytes + tile_bytes));
+
+    // H single-head (2 FP32 + 2 BF16 padded tiles = 198,656 B/blk), aliased
+    // with O slot-0 (FP32 QK + FP32 QS/QKV + BF16 QK_gated = 163,840 B/blk).
+    // Paired H aliases contiguous kkt_ws + h_ws (362,496 B/blk >= 330,752 B/blk).
+    GM_ADDR h_workspace_ptr = user_workspace + offset;
+    GM_ADDR o_workspace_qk_ptr = h_workspace_ptr;
+    GM_ADDR o_workspace_qs_ptr =
+        o_workspace_qk_ptr + static_cast<uint64_t>(block_dim) * fp32_tile_bytes;
+    GM_ADDR o_workspace_gated_ptr =
+        o_workspace_qs_ptr + static_cast<uint64_t>(block_dim) * fp32_tile_bytes;
+    const uint64_t h_ws_per_block =
+        2 * (fp32_tile_bytes + 512) + 2 * (tile_bytes + 512);
+    offset += AlignWorkspace(
+        static_cast<uint64_t>(block_dim) * h_ws_per_block);
+
+    constexpr uint64_t kFp16SafeFlagStrideBytes = 64;
+    GM_ADDR fp16_safe_flags_ptr = user_workspace + offset;
+    GM_ADDR fp16_block_flags_ptr =
+        fp16_safe_flags_ptr +
+        static_cast<uint64_t>(block_dim) * 2ull * kFp16SafeFlagStrideBytes;
+    offset += AlignWorkspace(
+        static_cast<uint64_t>(block_dim) * 3ull * kFp16SafeFlagStrideBytes);
+#else
     GM_ADDR kkt_workspace_ptr = user_workspace + offset;
     GM_ADDR wy_workspace_a1_ptr =
         kkt_workspace_ptr + static_cast<uint64_t>(block_dim) * 2 * tile_bytes;
@@ -353,6 +469,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         o_workspace_qs_ptr + static_cast<uint64_t>(block_dim) * tile_bytes;
     offset += AlignWorkspace(
         static_cast<uint64_t>(block_dim) * 4 * (tile_bytes + 512));
+#endif
 
     GM_ADDR win_ssm_fp32_ptr = nullptr;
     GM_ADDR win_cu_seqlens_ptr = nullptr;
@@ -368,6 +485,9 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         reinterpret_cast<__gm__ GDN_PREFILL_COMPUTE_DTYPE *>(
             minus_identity_compute_ptr),
         static_cast<int64_t>(kChunkSize * kChunkSize));
+#if defined(GDN_PREFILL_ARCH_A2A3)
+    bool minus_id_is_bf16 = false;
+#endif
 
     const uint64_t loop_start =
         use_stream_windows ? static_cast<uint64_t>(cu_seqlens_gm[0]) : 0;
@@ -401,7 +521,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
 #if defined(GDN_PREFILL_ARCH_A5)
         true;
 #else
-        (tiling_data.global_null == 0 && tiling_data.conv_slot_stride == 0 && tiling_data.checkpoint_stride > 1);
+        false;
 #endif
     const uint32_t token_core_budget =
         tiling_data.base_dim_count > 0 &&
@@ -456,12 +576,16 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         GM_ADDR win_conv_ri_ptr =
             is_first_win ? conv_state_read_indices_ptr : conv_state_write_indices_ptr;
 
-        gdn_prefill_frontend::RunConv(
+        gdn_prefill_frontend::RunConv<GDN_PREFILL_COMPUTE_DTYPE>(
             win_mixed_qkv_ptr, conv_weight_ptr, win_conv_in_ptr, conv_state_out_ptr,
             win_conv_ri_ptr, conv_state_write_indices_ptr,
             win_cu_ptr, packed_qkv_compute_ptr,
             compact_conv_state_snapshot_ptr, frontend_tiling,
-            batch_size, tiling_data.conv_state_len);
+            batch_size, tiling_data.conv_state_len
+#if defined(GDN_PREFILL_ARCH_A2A3)
+            , fp16_safe_flags_ptr, false
+#endif
+        );
 
 #if defined(GDN_PREFILL_ARCH_A5)
         pipe_barrier(PIPE_ALL);
@@ -488,6 +612,88 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         return;
 #endif
 
+#if defined(GDN_PREFILL_ARCH_A2A3)
+        bool use_bf16_fallback = false;
+#if defined(__DAV_C220_VEC__)
+        {
+            // Single MTE2 burst (L2 broadcast, 0 DCCI!) loads all 2*block_dim AIV flags
+            // into UB, then AIV0 publishes 1 disjoint block-private cacheline to its AIC.
+            const uint32_t flag_count = block_dim * 2u;
+            __ubuf__ float *flags_ub_f =
+                reinterpret_cast<__ubuf__ float *>(static_cast<uintptr_t>(0));
+            copy_gm_to_ubuf(
+                flags_ub_f,
+                reinterpret_cast<__gm__ float *>(fp16_safe_flags_ptr),
+                0, 1, static_cast<uint16_t>(flag_count * 2u), 0, 0);
+            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+            __ubuf__ int32_t *flags_ub =
+                reinterpret_cast<__ubuf__ int32_t *>(static_cast<uintptr_t>(0));
+            for (uint32_t fi = 0; fi < flag_count; ++fi) {
+                if (flags_ub[static_cast<int32_t>(fi) * 16] != 0) {
+                    use_bf16_fallback = true;
+                    break;
+                }
+            }
+            set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            if (get_subblockid() == 0) {
+                const int64_t block_flag_off =
+                    static_cast<int64_t>(get_block_idx()) * 16;
+                AscendC::GlobalTensor<int32_t> block_flags_gm;
+                block_flags_gm.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t *>(fp16_block_flags_ptr));
+                block_flags_gm.SetValue(
+                    block_flag_off, use_bf16_fallback ? 1 : 0);
+                __asm__ __volatile__("");
+                AscendC::DataCacheCleanAndInvalid<
+                    int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                    AscendC::DcciDst::CACHELINE_ALL>(
+                    block_flags_gm[block_flag_off]);
+                __asm__ __volatile__("");
+                set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+                wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            }
+            ffts_cross_core_sync(
+                PIPE_MTE3,
+                qwen35_e2e_pto::GetffstMsg(0x02, pto::SYNC_AIV_FLAG));
+        }
+#elif defined(__DAV_C220_CUBE__)
+        {
+            wait_flag_dev(pto::SYNC_AIV_FLAG);
+            auto *block_flags_raw =
+                reinterpret_cast<__gm__ int32_t *>(fp16_block_flags_ptr);
+            const int64_t block_flag_off =
+                static_cast<int64_t>(get_block_idx()) * 16;
+            __gm__ int64_t *flag_line = reinterpret_cast<__gm__ int64_t *>(
+                block_flags_raw + block_flag_off);
+            dcci(flag_line, cache_line_t::SINGLE_CACHE_LINE,
+                 dcci_dst_t::CACHELINE_OUT);
+            __gm__ volatile int32_t *flag_ptr =
+                block_flags_raw + block_flag_off;
+            use_bf16_fallback = (*flag_ptr != 0);
+        }
+#endif
+        if (use_bf16_fallback) {
+            RunBf16FallbackFrontend(
+                win_mixed_qkv_ptr, conv_weight_ptr, win_conv_in_ptr,
+                conv_state_out_ptr, win_conv_ri_ptr,
+                conv_state_write_indices_ptr, win_cu_ptr,
+                packed_qkv_compute_ptr, compact_conv_state_snapshot_ptr,
+                frontend_tiling, batch_size, tiling_data.conv_state_len,
+                win_a_ptr, win_b_ptr, a_log_ptr, dt_bias_ptr, g_ptr,
+                beta_compute_ptr, static_cast<int64_t>(win_tokens),
+                static_cast<int32_t>(num_heads),
+                static_cast<int32_t>(tiling_data.vector_task_count),
+                round_g_to_bf16, minus_identity_ptr,
+                minus_identity_compute_ptr, minus_id_is_bf16);
+        } else if (minus_id_is_bf16) {
+            RestoreFp16SolveConstants(
+                minus_identity_ptr, minus_identity_compute_ptr,
+                minus_id_is_bf16);
+        }
+#endif
+
         const uint64_t q_bytes = win_tokens * key_heads * kHeadDim * kDtypeBytes;
         GM_ADDR q_ptr = packed_qkv_compute_ptr;
         GM_ADDR k_ptr = q_ptr + q_bytes;
@@ -505,8 +711,8 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
 
         // On A2/A3 with EnableHoOverlap=false, kkt_workspace_ptr and
         // h_workspace_ptr are contiguous and dead during chunk_h, providing
-        // >= block_dim * 264 KiB (>= 6 padded 33.28 KiB tiles/block) for
-        // dual-head paired chunk_h with zero extra workspace memory.
+        // block_dim * (163,840 + 198,656) = block_dim * 362,496 B
+        // (>= 330,752 B/blk = 4 FP32 + 2 BF16 padded tiles) for paired chunk_h.
 #if defined(GDN_PREFILL_ARCH_A2A3)
         GM_ADDR h_stage_ws_ptr =
             (static_cast<uint64_t>(batch_size) * heads >
@@ -517,62 +723,134 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         GM_ADDR h_stage_ws_ptr = h_workspace_ptr;
 #endif
         if (TILING_KEY_IS(101)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, half, true>(
-                q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
-                mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
-                win_norm_output_ptr, g_sum_ptr,
-                g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
-                u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
-                1, kkt_workspace_ptr,
-                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
-                o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
-                static_cast<int32_t>(heads), num_key_heads, batch_size,
-                static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
-                static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
-                win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
-                ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
-                ssm_state_read_indices_ptr,
-                static_cast<int64_t>(tiling_data.ssm_state_slots),
-                carry_in_fp32, carry_out_fp32,
-                tiling_data.ssm_slot_stride, tiling_data.global_null);
+#if defined(GDN_PREFILL_ARCH_A2A3)
+            if (use_bf16_fallback) {
+                qwen35_e2e_pto_bf16::mega_kernel_impl<true, true, true, false, true, true, half, true>(
+                    q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                    mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                    win_norm_output_ptr, g_sum_ptr,
+                    g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                    u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                    1, kkt_workspace_ptr,
+                    wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
+                    o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                    static_cast<int32_t>(heads), num_key_heads, batch_size,
+                    static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                    static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                    win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                    ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                    ssm_state_read_indices_ptr,
+                    static_cast<int64_t>(tiling_data.ssm_state_slots),
+                    carry_in_fp32, carry_out_fp32,
+                    tiling_data.ssm_slot_stride, tiling_data.global_null);
+            } else
+#endif
+            {
+                qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, half, true>(
+                    q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                    mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                    win_norm_output_ptr, g_sum_ptr,
+                    g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                    u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                    1, kkt_workspace_ptr,
+                    wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
+                    o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                    static_cast<int32_t>(heads), num_key_heads, batch_size,
+                    static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                    static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                    win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                    ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                    ssm_state_read_indices_ptr,
+                    static_cast<int64_t>(tiling_data.ssm_state_slots),
+                    carry_in_fp32, carry_out_fp32,
+                    tiling_data.ssm_slot_stride, tiling_data.global_null);
+            }
         } else if (TILING_KEY_IS(102)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, bfloat16_t, true>(
-                q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
-                mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
-                win_norm_output_ptr, g_sum_ptr,
-                g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
-                u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
-                1, kkt_workspace_ptr,
-                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
-                o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
-                static_cast<int32_t>(heads), num_key_heads, batch_size,
-                static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
-                static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
-                win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
-                ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
-                ssm_state_read_indices_ptr,
-                static_cast<int64_t>(tiling_data.ssm_state_slots),
-                carry_in_fp32, carry_out_fp32,
-                tiling_data.ssm_slot_stride, tiling_data.global_null);
+#if defined(GDN_PREFILL_ARCH_A2A3)
+            if (use_bf16_fallback) {
+                qwen35_e2e_pto_bf16::mega_kernel_impl<true, true, true, false, true, true, bfloat16_t, true>(
+                    q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                    mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                    win_norm_output_ptr, g_sum_ptr,
+                    g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                    u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                    1, kkt_workspace_ptr,
+                    wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
+                    o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                    static_cast<int32_t>(heads), num_key_heads, batch_size,
+                    static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                    static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                    win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                    ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                    ssm_state_read_indices_ptr,
+                    static_cast<int64_t>(tiling_data.ssm_state_slots),
+                    carry_in_fp32, carry_out_fp32,
+                    tiling_data.ssm_slot_stride, tiling_data.global_null);
+            } else
+#endif
+            {
+                qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, bfloat16_t, true>(
+                    q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                    mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                    win_norm_output_ptr, g_sum_ptr,
+                    g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                    u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                    1, kkt_workspace_ptr,
+                    wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
+                    o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                    static_cast<int32_t>(heads), num_key_heads, batch_size,
+                    static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                    static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                    win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                    ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                    ssm_state_read_indices_ptr,
+                    static_cast<int64_t>(tiling_data.ssm_state_slots),
+                    carry_in_fp32, carry_out_fp32,
+                    tiling_data.ssm_slot_stride, tiling_data.global_null);
+            }
         } else if (TILING_KEY_IS(100)) {
-            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, float, true>(
-                q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
-                mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
-                win_norm_output_ptr, g_sum_ptr,
-                g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
-                u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
-                1, kkt_workspace_ptr,
-                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
-                o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
-                static_cast<int32_t>(heads), num_key_heads, batch_size,
-                static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
-                static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
-                win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
-                ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
-                ssm_state_read_indices_ptr,
-                static_cast<int64_t>(tiling_data.ssm_state_slots),
-                carry_in_fp32, carry_out_fp32,
-                tiling_data.ssm_slot_stride, tiling_data.global_null);
+#if defined(GDN_PREFILL_ARCH_A2A3)
+            if (use_bf16_fallback) {
+                qwen35_e2e_pto_bf16::mega_kernel_impl<true, true, true, false, true, true, float, true>(
+                    q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                    mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                    win_norm_output_ptr, g_sum_ptr,
+                    g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                    u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                    1, kkt_workspace_ptr,
+                    wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
+                    o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                    static_cast<int32_t>(heads), num_key_heads, batch_size,
+                    static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                    static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                    win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                    ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                    ssm_state_read_indices_ptr,
+                    static_cast<int64_t>(tiling_data.ssm_state_slots),
+                    carry_in_fp32, carry_out_fp32,
+                    tiling_data.ssm_slot_stride, tiling_data.global_null);
+            } else
+#endif
+            {
+                qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, true, float, true>(
+                    q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                    mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                    win_norm_output_ptr, g_sum_ptr,
+                    g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                    u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                    1, kkt_workspace_ptr,
+                    wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_stage_ws_ptr,
+                    o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                    static_cast<int32_t>(heads), num_key_heads, batch_size,
+                    static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                    static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                    win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                    ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                    ssm_state_read_indices_ptr,
+                    static_cast<int64_t>(tiling_data.ssm_state_slots),
+                    carry_in_fp32, carry_out_fp32,
+                    tiling_data.ssm_slot_stride, tiling_data.global_null);
+            }
         }
 
         if (!is_last_win) {

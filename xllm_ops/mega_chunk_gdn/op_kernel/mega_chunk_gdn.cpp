@@ -454,8 +454,6 @@ AICORE inline void mega_prepare_solve_constants(
     __gm__ SrcT *src, __gm__ DstT *dst, int64_t element_count)
 {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
-    static_assert(!std::is_same_v<SrcT, DstT>,
-                  "mega_prepare_solve_constants requires distinct types.");
     if (get_subblockid() != 0) return;
     set_mask_norm();
     set_vector_mask(-1, -1);
@@ -497,17 +495,21 @@ AICORE inline void mega_prepare_solve_constants(
         AscendC::DataCopyExtParams output_params(
             1, valid * sizeof(DstT), 0, 0, 0);
 
-        auto negative_local = output_queue.AllocTensor<DstT>();
-        if constexpr (std::is_same_v<SrcT, float>) {
-            AscendC::Cast(negative_local, src_local,
-                          AscendC::RoundMode::CAST_RINT, valid);
-        } else if constexpr (std::is_same_v<DstT, float>) {
-            AscendC::Cast(negative_local, src_local,
-                          AscendC::RoundMode::CAST_NONE, valid);
-        } else {
+        if constexpr (!std::is_same_v<SrcT, float>) {
             AscendC::Cast(fp32_local, src_local,
                           AscendC::RoundMode::CAST_NONE, valid);
             AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        auto negative_local = output_queue.AllocTensor<DstT>();
+        if constexpr (std::is_same_v<SrcT, float> && std::is_same_v<DstT, float>) {
+            AscendC::Muls(negative_local, src_local, 1.0f, valid);
+        } else if constexpr (std::is_same_v<SrcT, float>) {
+            AscendC::Cast(negative_local, src_local,
+                          AscendC::RoundMode::CAST_RINT, valid);
+        } else if constexpr (std::is_same_v<DstT, float>) {
+            AscendC::Muls(negative_local, fp32_local, 1.0f, valid);
+        } else {
             AscendC::Cast(negative_local, fp32_local,
                           AscendC::RoundMode::CAST_RINT, valid);
         }
@@ -518,17 +520,17 @@ AICORE inline void mega_prepare_solve_constants(
 
         auto identity_local = output_queue.AllocTensor<DstT>();
         if constexpr (std::is_same_v<SrcT, float>) {
-            AscendC::Cast(identity_local, src_local,
-                          AscendC::RoundMode::CAST_RINT, valid);
-        } else if constexpr (std::is_same_v<DstT, float>) {
-            AscendC::Cast(identity_local, src_local,
-                          AscendC::RoundMode::CAST_NONE, valid);
+            AscendC::Muls(fp32_local, src_local, -1.0f, valid);
+        } else {
+            AscendC::Muls(fp32_local, fp32_local, -1.0f, valid);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        if constexpr (std::is_same_v<DstT, float>) {
+            AscendC::Muls(identity_local, fp32_local, 1.0f, valid);
         } else {
             AscendC::Cast(identity_local, fp32_local,
                           AscendC::RoundMode::CAST_RINT, valid);
         }
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Muls(identity_local, identity_local, DstT(-1), valid);
         output_queue.EnQue(identity_local);
         identity_local = output_queue.DeQue<DstT>();
         AscendC::DataCopyPad(dst_gm[element_count + offset], identity_local,
@@ -536,7 +538,7 @@ AICORE inline void mega_prepare_solve_constants(
         output_queue.FreeTensor(identity_local);
 
         auto zero_local = output_queue.AllocTensor<DstT>();
-        AscendC::Duplicate(zero_local, DstT(0), valid);
+        AscendC::Duplicate(zero_local, DstT(0.0f), valid);
         output_queue.EnQue(zero_local);
         zero_local = output_queue.DeQue<DstT>();
         AscendC::DataCopyPad(dst_gm[2 * element_count + offset], zero_local,

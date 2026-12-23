@@ -865,7 +865,16 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     OPS_LOG_E(context, "[MegaGdnMtpDecode] context->GetWorkspaceSizes(1) returned nullptr");
     return ge::GRAPH_FAILED;
   }
-  workspace_sizes[0] = platform.GetLibApiWorkSpaceSize();
+  size_t user_ws = 0;
+  if (use_head_balanced) {
+    const size_t raw_bytes =
+        static_cast<size_t>(info.batch_size) *
+        static_cast<size_t>(info.sequence_length) *
+        static_cast<size_t>(2 * info.num_k_heads) *
+        static_cast<size_t>(kHeadDim) * sizeof(float);
+    user_ws = (raw_bytes + 511u) & ~static_cast<size_t>(511u);
+  }
+  workspace_sizes[0] = platform.GetLibApiWorkSpaceSize() + user_ws;
   return ge::GRAPH_SUCCESS;
 }
 

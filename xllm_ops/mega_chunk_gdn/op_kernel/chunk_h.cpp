@@ -340,6 +340,32 @@ AICORE PTO_INLINE ChunkHWorkItem ResolveChunkHWorkItem(
   return item;
 }
 
+template <int32_t D>
+AICORE PTO_INLINE constexpr int64_t ChunkHStateSlotStride()
+{
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  return static_cast<int64_t>(D) * D *
+         static_cast<int64_t>(sizeof(float) / sizeof(ComputeT));
+#else
+  return static_cast<int64_t>(D) * D;
+#endif
+}
+
+#if defined(__DAV_C220_VEC__) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+template <int32_t Cols>
+AICORE PTO_INLINE void LoadFp32RowsFast(
+    uint64_t ub_addr, __gm__ float *src_gm, int32_t rows)
+{
+  static_assert((Cols * static_cast<int32_t>(sizeof(float))) % 32 == 0,
+                "Row byte width must be 32B-aligned for copy_gm_to_ubuf");
+  constexpr int32_t BlocksPerRow =
+      Cols * static_cast<int32_t>(sizeof(float)) / 32;
+  __ubuf__ float *dst_ptr = reinterpret_cast<__ubuf__ float *>(ub_addr);
+  copy_gm_to_ubuf(dst_ptr, src_gm, 0, 1,
+                  static_cast<uint16_t>(rows * BlocksPerRow), 0, 0);
+}
+#endif
+
 #if defined(__DAV_C220_CUBE__)
 template <int32_t D, int32_t C, int32_t FlagBase,
           bool WaitStateReady = true, bool PublishReady = true>
@@ -351,9 +377,13 @@ AICORE PTO_INLINE void paired_cube_ws(
     bool use_chunk_packed_wuv, int64_t ws_ws_base,
     TileMatL1<ComputeT, D, D, D, D> &s_l1,
     TileMatL1<ComputeT, C, D, C, D> &w_l1,
-    TileAcc<float, C, D, C, D> &ws_l0)
+    TileAcc<float, C, D, C, D> &ws_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    , bool &ws_l0_fix_pending
+#endif
+    )
 {
-  constexpr int32_t DD = D * D;
+  constexpr int64_t S_SLOT_STRIDE = ChunkHStateSlotStride<D>();
   if constexpr (WaitStateReady) {
     wait_flag_dev(FlagBase + 3);
   }
@@ -389,27 +419,45 @@ AICORE PTO_INLINE void paired_cube_ws(
     }
   }
   {
-    const int64_t s_state_offset = ((chunk_offset + ci) * H + head) * DD;
+    const int64_t s_state_offset =
+        ((chunk_offset + ci) * H + head) * S_SLOT_STRIDE;
     GmShape2D s_shape(D, D);
     GmStride2D s_stride(D);
     GmTensor2D<ComputeT> s_global(S_handle + s_state_offset, s_shape, s_stride);
     TLOAD(s_l1, s_global);
   }
 
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  if (ws_l0_fix_pending) {
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    ws_l0_fix_pending = false;
+  }
+#else
   set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
   wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+#endif
   gemm_v0<ComputeT, float, C, D, D, C, D, D, D, false, false>(
       w_l1, s_l1, ws_l0, true);
 
   {
     GmShape2D ws_shape(C, D);
     GmStride2D ws_stride(D);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    GmTensor2D<float> ws_global(
+        reinterpret_cast<__gm__ float *>(workspace_handle + ws_ws_base),
+        ws_shape, ws_stride);
+#else
     GmTensor2D<ComputeT> ws_global(workspace_handle + ws_ws_base, ws_shape,
                                   ws_stride);
+#endif
     DynAccTile<float, C, D> ws_store(C, D);
     TASSIGN(ws_store, 0);
     TSTORE(ws_global, ws_store);
   }
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+  ws_l0_fix_pending = true;
+#endif
   if constexpr (PublishReady) {
     ffts_cross_core_sync(PIPE_FIX,
                          1 | (2 << 4) | (FlagBase << 8));
@@ -423,9 +471,13 @@ AICORE PTO_INLINE void paired_cube_qs(
     int32_t valid, int32_t H, int32_t Hg,
     TileMatL1<ComputeT, D, D, D, D> &s_l1,
     TileMatL1<ComputeT, C, D, C, D> &q_l1,
-    TileAcc<float, C, D, C, D> &ws_l0)
+    TileAcc<float, C, D, C, D> &ws_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    , bool &ws_l0_fix_pending
+#endif
+    )
 {
-  constexpr int32_t DD = D * D;
+  constexpr int64_t S_SLOT_STRIDE = ChunkHStateSlotStride<D>();
   const int64_t q_offset = (chunk_start * Hg + head_g) * D;
   GmShape2D q_shape(valid, D);
   GmStride2D q_stride(Hg * D);
@@ -437,18 +489,35 @@ AICORE PTO_INLINE void paired_cube_qs(
     TFILLPAD(q_l1_load, q_l1_load);
   }
 
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  if (ws_l0_fix_pending) {
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    ws_l0_fix_pending = false;
+  }
+#else
   set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
   wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+#endif
   gemm_v0<ComputeT, float, C, D, D, C, D, D, D, false, false>(
       q_l1, s_l1, ws_l0, true);
 
-  const int64_t qs_offset = ((chunk_offset + ci) * H + head) * DD;
+  const int64_t qs_offset = ((chunk_offset + ci) * H + head) * S_SLOT_STRIDE;
   GmShape2D qs_shape(C, D);
   GmStride2D qs_stride(D);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  GmTensor2D<float> qs_global(
+      reinterpret_cast<__gm__ float *>(S_handle + qs_offset),
+      qs_shape, qs_stride);
+#else
   GmTensor2D<ComputeT> qs_global(S_handle + qs_offset, qs_shape, qs_stride);
+#endif
   DynAccTile<float, C, D> qs_store(C, D);
   TASSIGN(qs_store, 0);
   TSTORE(qs_global, qs_store);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+  ws_l0_fix_pending = true;
+#endif
 }
 
 template <int32_t D, int32_t C, int32_t FlagBase,
@@ -459,7 +528,11 @@ AICORE PTO_INLINE void paired_cube_kv(
     int64_t ws_k_base, int64_t ws_kv_base,
     TileMatL1<ComputeT, D, C, D, C> &k_l1,
     TileMatL1<ComputeT, C, D, C, D> &v_l1,
-    TileAcc<float, D, D, D, D> &kv_l0)
+    TileAcc<float, D, D, D, D> &kv_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    , bool &kv_l0_fix_pending
+#endif
+    )
 {
   if constexpr (WaitInputReady) {
     wait_flag_dev(FlagBase + 1);
@@ -489,19 +562,38 @@ AICORE PTO_INLINE void paired_cube_kv(
     }
   }
 
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  // kv_l0 lives in SecondL0CAddr (disjoint from ws_l0 at L0C[0]), so KV GEMM
+  // overlaps 100% with the prior Q@S 64 KiB FP32 Fixpipe store!
+  if (kv_l0_fix_pending) {
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+    kv_l0_fix_pending = false;
+  }
+#else
   set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
   wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+#endif
   gemm_v0<ComputeT, float, D, D, C, D, D, C, C, true, false>(
       k_l1, v_l1, kv_l0, true);
   {
     GmShape2D kv_shape(D, D);
     GmStride2D kv_stride(D);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    GmTensor2D<float> kv_global(
+        reinterpret_cast<__gm__ float *>(workspace_handle + ws_kv_base),
+        kv_shape, kv_stride);
+#else
     GmTensor2D<ComputeT> kv_global(workspace_handle + ws_kv_base, kv_shape,
                                   kv_stride);
+#endif
     DynAccTile<float, D, D> kv_store(D, D);
     TASSIGN(kv_store, C * D * static_cast<int32_t>(sizeof(float)));
     TSTORE(kv_global, kv_store);
   }
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  set_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+  kv_l0_fix_pending = true;
+#endif
   if constexpr (PublishReady) {
     ffts_cross_core_sync(
         PIPE_FIX, 1 | (2 << 4) | ((FlagBase + 2) << 8));
@@ -535,7 +627,11 @@ AICORE PTO_INLINE void paired_vec_init(
     TLOAD(state_ub, carry_global);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+#else
     TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+#endif
   } else if (has_initial_state != 0) {
     if constexpr (LoadInitialStateCache) {
       const int32_t min_valid = (global_null != 0) ? 1 : 0;
@@ -555,7 +651,9 @@ AICORE PTO_INLINE void paired_vec_init(
           set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
           wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
           TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
           TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+#endif
         } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
           TLOAD(state_half, cache_global);
           set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -570,8 +668,10 @@ AICORE PTO_INLINE void paired_vec_init(
           TCVT(state_ub, state_cast, pto::RoundMode::CAST_NONE);
           pipe_barrier(PIPE_V);
           TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
           pipe_barrier(PIPE_V);
           TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+#endif
         }
       } else {
         TEXPANDS(state_ub, 0.0f);
@@ -594,7 +694,8 @@ AICORE PTO_INLINE void paired_vec_init(
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   {
-    const int64_t s_out_offset = (chunk_offset * H + head) * DD;
+    const int64_t s_out_offset =
+        (chunk_offset * H + head) * ChunkHStateSlotStride<D>();
     GmShape2D s_out_shape(HalfC, D);
     GmStride2D s_out_stride(D);
     GmTensor2D<ComputeT> s_out_global(
@@ -610,7 +711,7 @@ AICORE PTO_INLINE void paired_vec_init(
 }
 
 template <int32_t D, int32_t C, int32_t FlagBase, int32_t GUbAddr,
-          int32_t CoeffUbAddr, int32_t UUbAddr>
+          int32_t CoeffUbAddr, int32_t UUbAddr, int32_t WsUbAddr>
 AICORE PTO_INLINE void paired_vec_front(
     __gm__ ComputeT *K_handle, __gm__ ComputeT *U_handle,
     __gm__ float *G_handle, __gm__ ComputeT *V_handle,
@@ -744,7 +845,11 @@ AICORE PTO_INLINE void paired_vec_front(
   TMUL(k_ub, k_ub, coeff_2d_ub);
 #endif
   pipe_barrier(PIPE_V);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_RINT);
+#else
   TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+#endif
 
   // U load overlapped with K-scaling math above; wait now before TCVT(u_ub).
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
@@ -765,6 +870,15 @@ AICORE PTO_INLINE void paired_vec_front(
   wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 
   wait_flag_dev(FlagBase);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  LoadFp32RowsFast<D>(
+      static_cast<uint64_t>(WsUbAddr),
+      reinterpret_cast<__gm__ float *>(workspace_handle + ws_ws_base) +
+          vid * HalfC * D,
+      HalfC);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#else
   {
     GmShape2D ws_shape(HalfC, D);
     GmStride2D ws_stride(D);
@@ -775,9 +889,14 @@ AICORE PTO_INLINE void paired_vec_front(
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   TCVT(ws_ub, u_ub_half, pto::RoundMode::CAST_NONE);
+#endif
   TSUB(u_ub, u_ub, ws_ub);
   pipe_barrier(PIPE_V);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_RINT);
+#else
   TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
+#endif
 
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -798,7 +917,7 @@ AICORE PTO_INLINE void paired_vec_front(
   wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
 }
 
-template <int32_t D, int32_t C, int32_t FlagBase>
+template <int32_t D, int32_t C, int32_t FlagBase, int32_t KvUbAddr>
 AICORE PTO_INLINE void paired_vec_finish(
     __gm__ ComputeT *S_handle, __gm__ ComputeT *workspace_handle,
     int64_t head, int64_t chunk_offset, int32_t ci, int32_t num_chunks,
@@ -808,8 +927,17 @@ AICORE PTO_INLINE void paired_vec_finish(
     TileUbDataND<float, C / 2, D, C / 2, D> &kv_ub)
 {
   constexpr int32_t HalfC = C / 2;
-  constexpr int32_t DD = D * D;
+  constexpr int64_t S_SLOT_STRIDE = ChunkHStateSlotStride<D>();
   wait_flag_dev(FlagBase + 2);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  LoadFp32RowsFast<D>(
+      static_cast<uint64_t>(KvUbAddr),
+      reinterpret_cast<__gm__ float *>(workspace_handle + ws_kv_base) +
+          vid * HalfC * D,
+      HalfC);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#else
   {
     GmShape2D kv_shape(HalfC, D);
     GmStride2D kv_stride(D);
@@ -821,14 +949,24 @@ AICORE PTO_INLINE void paired_vec_finish(
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   TCVT(kv_ub, state_half, pto::RoundMode::CAST_NONE);
   pipe_barrier(PIPE_V);
+#endif
   TADD(state_ub, state_ub, kv_ub);
   pipe_barrier(PIPE_V);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+#endif
 
   if (ci + 1 < num_chunks) {
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+#else
     TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+#endif
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    const int64_t s_out_offset = ((chunk_offset + ci + 1) * H + head) * DD;
+    const int64_t s_out_offset =
+        ((chunk_offset + ci + 1) * H + head) * S_SLOT_STRIDE;
     {
       GmShape2D s_out_shape(HalfC, D);
       GmStride2D s_out_stride(D);
@@ -885,20 +1023,27 @@ AICORE PTO_INLINE void paired_vec_store_final(
       GmStride2D cache_stride(D);
       GmTensor2D<StateCacheT> cache_global(final_state_cache + cache_offset,
                                            cache_shape, cache_stride);
-      TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
-      pipe_barrier(PIPE_V);
       if constexpr (IsSameCacheT<StateCacheT, float>::value) {
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
+        TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+        pipe_barrier(PIPE_V);
         TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
+#endif
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         TSTORE(cache_global, state_ub);
       } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
+        TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         TSTORE(cache_global, state_half);
       } else {
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
+        TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+        pipe_barrier(PIPE_V);
         TCVT(state_ub, state_half, pto::RoundMode::CAST_NONE);
         pipe_barrier(PIPE_V);
+#endif
         TileUbDataND<StateCacheT, HalfC, D, HalfC, D> state_cast;
         TASSIGN(state_cast, state_half_addr);
         TCVT(state_cast, state_ub, pto::RoundMode::CAST_RINT);
@@ -908,7 +1053,11 @@ AICORE PTO_INLINE void paired_vec_store_final(
       }
     }
   } else {
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    TCVT(state_half, state_ub, pto::RoundMode::CAST_RINT);
+#else
     TCVT(state_half, state_ub, pto::RoundMode::CAST_NONE);
+#endif
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     const int64_t fs_offset = (seq_idx * H + head) * DD + vid * HalfC * D;
@@ -1015,6 +1164,11 @@ AICORE void GDN_CHUNK_H_KERNEL(
   static_assert(GDN_H_WORKSPACE_PAD_BYTES % sizeof(ComputeT) == 0);
   constexpr int32_t WS_FIELD_STRIDE =
       DD + GDN_H_WORKSPACE_PAD_BYTES / sizeof(ComputeT);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  constexpr int32_t WS_FP32_STRIDE =
+      DD * static_cast<int32_t>(sizeof(float) / sizeof(ComputeT)) +
+      GDN_H_WORKSPACE_PAD_BYTES / static_cast<int32_t>(sizeof(ComputeT));
+#endif
 
   TileMatL1<ComputeT, D, D, D, D> s_l1;
   TASSIGN(s_l1, 0);
@@ -1120,6 +1274,10 @@ AICORE void GDN_CHUNK_H_KERNEL(
 #endif
 
 #if defined(__DAV_C220_CUBE__)
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  bool ws_l0_fix_pending = false;
+  bool kv_l0_fix_pending = false;
+#endif
   for (int64_t wi = 0; wi < num_waves; ) {
     const int64_t pid = wi * block_num + cid;
     if (pid >= total_work) break;
@@ -1133,6 +1291,28 @@ AICORE void GDN_CHUNK_H_KERNEL(
       if (w0.num_chunks > 0 && w0.num_chunks == w1.num_chunks &&
           (w0.slen % C) == 0 && (w1.slen % C) == 0) {
         const int32_t num_chunks = static_cast<int32_t>(w0.num_chunks);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        const int64_t ws_fp32_core_off =
+            static_cast<int64_t>(cid) * WS_FP32_STRIDE;
+        const int64_t ws_half_core_off =
+            static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
+        const int64_t ws_fp32_span =
+            static_cast<int64_t>(block_num) * WS_FP32_STRIDE;
+        const int64_t ws_half_span =
+            static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
+        // 6-tile paired layout: ws_ws/ws_kv in FP32, ws_k in ComputeT.
+        // Total = block_num * (4 * 66,048 + 2 * 33,280) = block_num * 330,752 B.
+        const int64_t ws_ws_base0 = ws_fp32_core_off;
+        const int64_t ws_k_base0 = ws_fp32_span + ws_half_core_off;
+        const int64_t ws_kv_base0 =
+            ws_fp32_span + ws_half_span + ws_fp32_core_off;
+        const int64_t ws_ws_base1 =
+            2 * ws_fp32_span + ws_half_span + ws_fp32_core_off;
+        const int64_t ws_k_base1 =
+            3 * ws_fp32_span + ws_half_span + ws_half_core_off;
+        const int64_t ws_kv_base1 =
+            3 * ws_fp32_span + 2 * ws_half_span + ws_fp32_core_off;
+#else
         const int64_t ws_core_offset =
             static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
         const int64_t ws_field_span =
@@ -1146,6 +1326,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
         const int64_t ws_ws_base1 = 3 * ws_field_span + ws_core_offset;
         const int64_t ws_k_base1 = 4 * ws_field_span + ws_core_offset;
         const int64_t ws_kv_base1 = 5 * ws_field_span + ws_core_offset;
+#endif
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
         constexpr int32_t v_stride = D;
         const int64_t v_head_base0 =
@@ -1179,28 +1360,52 @@ AICORE void GDN_CHUNK_H_KERNEL(
           paired_cube_ws<D, C, 0, true, true>(
               W_handle, S_handle, workspace_handle, w0.head, chunk_start0,
               w0.chunk_offset, ci, C, H, total_tokens, use_chunk_packed_wuv,
-              ws_ws_base0, s_l1, w_l1, ws_l0);
+              ws_ws_base0, s_l1, w_l1, ws_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              , ws_l0_fix_pending
+#endif
+          );
           paired_cube_qs<D, C>(Q_handle, S_handle, w0.head, w0.head_g,
                                chunk_start0, w0.chunk_offset, ci, C, H, Hg,
-                               s_l1, q_l1, ws_l0);
+                               s_l1, q_l1, ws_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                               , ws_l0_fix_pending
+#endif
+          );
 
           paired_cube_ws<D, C, 4, true, true>(
               W_handle, S_handle, workspace_handle, w1.head, chunk_start1,
               w1.chunk_offset, ci, C, H, total_tokens, use_chunk_packed_wuv,
-              ws_ws_base1, s_l1, w_l1, ws_l0);
+              ws_ws_base1, s_l1, w_l1, ws_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              , ws_l0_fix_pending
+#endif
+          );
           paired_cube_qs<D, C>(Q_handle, S_handle, w1.head, w1.head_g,
                                chunk_start1, w1.chunk_offset, ci, C, H, Hg,
-                               s_l1, q_l1, ws_l0);
+                               s_l1, q_l1, ws_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+                               , ws_l0_fix_pending
+#endif
+          );
 
           paired_cube_kv<D, C, 0, true, true>(
               V_handle, workspace_handle, C, v_stride,
               v_head_base0 + static_cast<int64_t>(ci) * v_chunk_stride,
-              ws_k_base0, ws_kv_base0, k_l1, v_l1, kv_l0);
+              ws_k_base0, ws_kv_base0, k_l1, v_l1, kv_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              , kv_l0_fix_pending
+#endif
+          );
 
           paired_cube_kv<D, C, 4, true, true>(
               V_handle, workspace_handle, C, v_stride,
               v_head_base1 + static_cast<int64_t>(ci) * v_chunk_stride,
-              ws_k_base1, ws_kv_base1, k_l1, v_l1, kv_l0);
+              ws_k_base1, ws_kv_base1, k_l1, v_l1, kv_l0
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+              , kv_l0_fix_pending
+#endif
+          );
         }
         wi += 2;
         continue;
@@ -1266,6 +1471,24 @@ AICORE void GDN_CHUNK_H_KERNEL(
     const int64_t v_chunk_stride =
         static_cast<int64_t>(H) * C * D;
 #endif
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    const int64_t ws_fp32_core_off =
+        static_cast<int64_t>(cid) * WS_FP32_STRIDE;
+    const int64_t ws_half_core_off =
+        static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
+    const int64_t ws_fp32_span =
+        static_cast<int64_t>(block_num) * WS_FP32_STRIDE;
+    const int64_t ws_half_span =
+        static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
+    // Match paired slots 0/1/2 identically so single-head cores and paired
+    // cores never alias across waves when B*H > block_num.
+    const int64_t ws_ws_base = ws_fp32_core_off;
+    const int64_t ws_k_base = ws_fp32_span + ws_half_core_off;
+    const int64_t ws_kv_base =
+        ws_fp32_span + ws_half_span + ws_fp32_core_off;
+    const int64_t ws_s_base = 0;
+    (void)ws_s_base;
+#else
     const int64_t ws_core_offset =
         static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
     const int64_t ws_field_span =
@@ -1274,6 +1497,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
     const int64_t ws_k_base = ws_field_span + ws_core_offset;
     const int64_t ws_s_base = 2 * ws_field_span + ws_core_offset;
     const int64_t ws_kv_base = 3 * ws_field_span + ws_core_offset;
+#endif
     // One per-core scratch region stores:
     //   WS_WS : ws = W_i @ S_i
     //   WS_K  : k_tilde
@@ -1307,7 +1531,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
       wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
       {
         const int64_t s_state_offset =
-            ((chunk_offset + ci) * H + head) * DD;
+            ((chunk_offset + ci) * H + head) * ChunkHStateSlotStride<D>();
         GmShape2D s_shape(D, D);
         GmStride2D s_stride(D);
         GmTensor2D<ComputeT> s_global(S_handle + s_state_offset, s_shape,
@@ -1363,8 +1587,15 @@ AICORE void GDN_CHUNK_H_KERNEL(
         }
       }
 
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      if (ws_l0_fix_pending) {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        ws_l0_fix_pending = false;
+      }
+#else
       set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
       wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+#endif
       // Apply the carried recurrent state to every token in this chunk.
       gemm_v0<ComputeT, float, C, D, D, C, D, D, D, false, false>(
           w_l1, s_l1, ws_l0, (bool)1);
@@ -1386,29 +1617,57 @@ AICORE void GDN_CHUNK_H_KERNEL(
       {
         GmShape2D ws_shape(C, D);
         GmStride2D ws_stride(D);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        GmTensor2D<float> ws_global(
+            reinterpret_cast<__gm__ float *>(workspace_handle + ws_ws_base),
+            ws_shape, ws_stride);
+#else
         GmTensor2D<ComputeT> ws_global(workspace_handle + ws_ws_base,
                                    ws_shape, ws_stride);
+#endif
         DynAccTile<float, C, D> ws_store(C, D);
         TASSIGN(ws_store, 0);
         // Save ws_i so the Vec phase can do `v_new = U_i - ws_i`.
         TSTORE(ws_global, ws_store);
       }
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+      ws_l0_fix_pending = true;
+#endif
       ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (0 << 8));
 
       if (emit_precomputed_qs) {
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        if (ws_l0_fix_pending) {
+          wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+          ws_l0_fix_pending = false;
+        }
+#else
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+#endif
         gemm_v0<ComputeT, float, C, D, D, C, D, D, D, false, false>(
             q_l1, s_l1, ws_l0, (bool)1);
 
-        const int64_t qs_offset = ((chunk_offset + ci) * H + head) * DD;
+        const int64_t qs_offset =
+            ((chunk_offset + ci) * H + head) * ChunkHStateSlotStride<D>();
         GmShape2D qs_shape(C, D);
         GmStride2D qs_stride(D);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_OWS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        GmTensor2D<float> qs_global(
+            reinterpret_cast<__gm__ float *>(S_handle + qs_offset), qs_shape,
+            qs_stride);
+#else
         GmTensor2D<ComputeT> qs_global(S_handle + qs_offset, qs_shape,
                                      qs_stride);
+#endif
         DynAccTile<float, C, D> qs_store(C, D);
         TASSIGN(qs_store, 0);
         TSTORE(qs_global, qs_store);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        ws_l0_fix_pending = true;
+#endif
       }
 
 #if defined(PTO_NPU_ARCH_A5)
@@ -1478,8 +1737,17 @@ AICORE void GDN_CHUNK_H_KERNEL(
         }
       }
 
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      // kv_l0 uses SecondL0CAddr (disjoint from ws_l0 at L0C[0]), so KV GEMM
+      // overlaps 100% with the preceding Q@S 64 KiB FP32 Fixpipe store!
+      if (kv_l0_fix_pending) {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+        kv_l0_fix_pending = false;
+      }
+#else
       set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
       wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+#endif
       // This chunk contributes the additive update K_i^T V_i to the state recurrence.
       gemm_v0<ComputeT, float, D, D, C, D, D, C, C, true, false>(
           k_l1, v_l1, kv_l0, (bool)1);
@@ -1487,16 +1755,36 @@ AICORE void GDN_CHUNK_H_KERNEL(
       {
         GmShape2D kv_shape(D, D);
         GmStride2D kv_stride(D);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        GmTensor2D<float> kv_global(
+            reinterpret_cast<__gm__ float *>(workspace_handle + ws_kv_base),
+            kv_shape, kv_stride);
+#else
         GmTensor2D<ComputeT> kv_global(workspace_handle + ws_kv_base,
                                    kv_shape, kv_stride);
+#endif
         DynAccTile<float, D, D> kv_store(D, D);
         TASSIGN(kv_store, SecondL0CAddr);
         // Save kv = k_tilde^T @ v_i_new so Vec can finish the state update.
         TSTORE(kv_global, kv_store);
       }
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      set_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+      kv_l0_fix_pending = true;
+#endif
       ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (2 << 8));
     }
   }
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+  if (ws_l0_fix_pending) {
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    ws_l0_fix_pending = false;
+  }
+  if (kv_l0_fix_pending) {
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+    kv_l0_fix_pending = false;
+  }
+#endif
 #endif
 #if defined(__DAV_C220_VEC__)
   set_mask_norm();
@@ -1516,6 +1804,26 @@ AICORE void GDN_CHUNK_H_KERNEL(
       if (w0.num_chunks > 0 && w0.num_chunks == w1.num_chunks &&
           (w0.slen % C) == 0 && (w1.slen % C) == 0) {
         const int32_t num_chunks = static_cast<int32_t>(w0.num_chunks);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        const int64_t ws_fp32_core_off =
+            static_cast<int64_t>(cid) * WS_FP32_STRIDE;
+        const int64_t ws_half_core_off =
+            static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
+        const int64_t ws_fp32_span =
+            static_cast<int64_t>(block_num) * WS_FP32_STRIDE;
+        const int64_t ws_half_span =
+            static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
+        const int64_t ws_ws_base0 = ws_fp32_core_off;
+        const int64_t ws_k_base0 = ws_fp32_span + ws_half_core_off;
+        const int64_t ws_kv_base0 =
+            ws_fp32_span + ws_half_span + ws_fp32_core_off;
+        const int64_t ws_ws_base1 =
+            2 * ws_fp32_span + ws_half_span + ws_fp32_core_off;
+        const int64_t ws_k_base1 =
+            3 * ws_fp32_span + ws_half_span + ws_half_core_off;
+        const int64_t ws_kv_base1 =
+            3 * ws_fp32_span + 2 * ws_half_span + ws_fp32_core_off;
+#else
         const int64_t ws_core_offset =
             static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
         const int64_t ws_field_span =
@@ -1526,6 +1834,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
         const int64_t ws_ws_base1 = 3 * ws_field_span + ws_core_offset;
         const int64_t ws_k_base1 = 4 * ws_field_span + ws_core_offset;
         const int64_t ws_kv_base1 = 5 * ws_field_span + ws_core_offset;
+#endif
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
         constexpr int32_t v_stride = D;
         const int64_t v_head_base0 =
@@ -1567,22 +1876,22 @@ AICORE void GDN_CHUNK_H_KERNEL(
         for (int32_t ci = 0; ci < num_chunks; ++ci) {
           const int64_t chunk_start0 = w0.bos + static_cast<int64_t>(ci) * C;
           const int64_t chunk_start1 = w1.bos + static_cast<int64_t>(ci) * C;
-          paired_vec_front<D, C, 0, G_UB, COEFF_UB, U_UB>(
+          paired_vec_front<D, C, 0, G_UB, COEFF_UB, U_UB, WS_UB>(
               K_handle, U_handle, G_handle, V_handle, workspace_handle,
               w0.head, w0.head_g, chunk_start0, w0.chunk_offset, C, ci, H, Hg,
               total_tokens, vid, use_chunk_packed_wuv, v_stride, v_head_base0,
               v_chunk_stride, ws_ws_base0, ws_k_base0, s_ub, k_ub_half, g_ub,
               u_ub_half, k_ub, g_last_tail_ub, coeff_ub, u_ub, ws_ub);
-          paired_vec_front<D, C, 4, G_UB, COEFF_UB, U_UB>(
+          paired_vec_front<D, C, 4, G_UB, COEFF_UB, U_UB, WS_UB>(
               K_handle, U_handle, G_handle, V_handle, workspace_handle,
               w1.head, w1.head_g, chunk_start1, w1.chunk_offset, C, ci, H, Hg,
               total_tokens, vid, use_chunk_packed_wuv, v_stride, v_head_base1,
               v_chunk_stride, ws_ws_base1, ws_k_base1, s_alt_ub, k_ub_half,
               g_ub, u_ub_half, k_ub, g_last_tail_ub, coeff_ub, u_ub, ws_ub);
-          paired_vec_finish<D, C, 0>(
+          paired_vec_finish<D, C, 0, KV_UB>(
               S_handle, workspace_handle, w0.head, w0.chunk_offset, ci,
               num_chunks, H, vid, ws_kv_base0, s_ub, s_ub_half, kv_ub);
-          paired_vec_finish<D, C, 4>(
+          paired_vec_finish<D, C, 4, KV_UB>(
               S_handle, workspace_handle, w1.head, w1.chunk_offset, ci,
               num_chunks, H, vid, ws_kv_base1, s_alt_ub, s_ub_half, kv_ub);
         }
@@ -1658,6 +1967,24 @@ AICORE void GDN_CHUNK_H_KERNEL(
     const int64_t v_chunk_stride =
         static_cast<int64_t>(H) * C * D;
 #endif
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+    const int64_t ws_fp32_core_off =
+        static_cast<int64_t>(cid) * WS_FP32_STRIDE;
+    const int64_t ws_half_core_off =
+        static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
+    const int64_t ws_fp32_span =
+        static_cast<int64_t>(block_num) * WS_FP32_STRIDE;
+    const int64_t ws_half_span =
+        static_cast<int64_t>(block_num) * WS_FIELD_STRIDE;
+    // Match paired slots 0/1/2 identically so single-head cores and paired
+    // cores never alias across waves when B*H > block_num.
+    const int64_t ws_ws_base = ws_fp32_core_off;
+    const int64_t ws_k_base = ws_fp32_span + ws_half_core_off;
+    const int64_t ws_kv_base =
+        ws_fp32_span + ws_half_span + ws_fp32_core_off;
+    const int64_t ws_s_base = 0;
+    (void)ws_s_base;
+#else
     const int64_t ws_core_offset =
         static_cast<int64_t>(cid) * WS_FIELD_STRIDE;
     const int64_t ws_field_span =
@@ -1666,6 +1993,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
     const int64_t ws_k_base = ws_field_span + ws_core_offset;
     const int64_t ws_s_base = 2 * ws_field_span + ws_core_offset;
     const int64_t ws_kv_base = 3 * ws_field_span + ws_core_offset;
+#endif
 
     if (num_chunks <= 0 && output_final_state == 0) {
       continue;
@@ -1682,7 +2010,11 @@ AICORE void GDN_CHUNK_H_KERNEL(
       TLOAD(carry_load, carry_global);
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+#else
       TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_NONE);
+#endif
     } else if (has_initial_state != 0) {
       if constexpr (LoadInitialStateCache) {
 #if defined(GDN_A5_VECTOR_KERNEL) && \
@@ -1730,7 +2062,9 @@ AICORE void GDN_CHUNK_H_KERNEL(
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             if (num_chunks > 0) {
               TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
               TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+#endif
             }
           } else if constexpr (IsSameCacheT<StateCacheT, ComputeT>::value) {
             DynVecTile<ComputeT, HalfC, D> cache_load(HalfC, D);
@@ -1753,8 +2087,10 @@ AICORE void GDN_CHUNK_H_KERNEL(
               TCVT(s_ub, s_ub_cast, pto::RoundMode::CAST_NONE);
               pipe_barrier(PIPE_V);
               TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
               pipe_barrier(PIPE_V);
               TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
+#endif
             }
           }
         } else {
@@ -1793,7 +2129,8 @@ AICORE void GDN_CHUNK_H_KERNEL(
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     {
-      int64_t s_out_offset = (chunk_offset * H + head) * DD;
+      int64_t s_out_offset =
+          (chunk_offset * H + head) * ChunkHStateSlotStride<D>();
       GmShape2D s_out_shape(HalfC, D);
       GmStride2D s_out_stride(D);
       GmTensor2D<ComputeT> s_out_global(
@@ -1981,7 +2318,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
       pipe_barrier(PIPE_V);
       TROWEXPANDMUL(k_ub, k_ub, coeff_blocks_ub);
       pipe_barrier(PIPE_V);
-      TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+      TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_RINT);
 
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
       if (valid_rows > 0 && valid_rows != HalfC) {
@@ -2070,6 +2407,16 @@ AICORE void GDN_CHUNK_H_KERNEL(
 #endif
       set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      LoadFp32RowsFast<D>(
+          static_cast<uint64_t>(WS_UB),
+          reinterpret_cast<__gm__ float *>(workspace_handle + ws_ws_base) +
+              vid * HalfC * D,
+          HalfC);
+
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#else
       {
         GmShape2D ws_shape(HalfC, D);
         GmStride2D ws_stride(D);
@@ -2084,6 +2431,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       TCVT(ws_ub, u_ub_half, pto::RoundMode::CAST_NONE);
+#endif
       // v_i_new = U_i - W_i @ S_i.
       // In PyTorch notation:
       //   u_ub = u_ub - ws_ub
@@ -2104,7 +2452,11 @@ AICORE void GDN_CHUNK_H_KERNEL(
         TFILLPAD_INPLACE(u_ub_padded, u_live);
       }
       pipe_barrier(PIPE_V);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_RINT);
+#else
       TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
+#endif
 
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -2237,6 +2589,12 @@ AICORE void GDN_CHUNK_H_KERNEL(
           TEXPANDS(k_ub, 0.0f);
           pipe_barrier(PIPE_V);
           TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+          // KV_UB aliases lower K_UB; ensure PIPE_V finishes reading k_ub before
+          // MTE2 loads kv_ub directly into KV_UB below.
+          set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+          wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+#endif
         }
 
         {
@@ -2301,6 +2659,16 @@ AICORE void GDN_CHUNK_H_KERNEL(
 #endif
       set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      LoadFp32RowsFast<D>(
+          static_cast<uint64_t>(KV_UB),
+          reinterpret_cast<__gm__ float *>(workspace_handle + ws_kv_base) +
+              vid * HalfC * D,
+          HalfC);
+
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+#else
       {
         GmShape2D kv_shape(HalfC, D);
         GmStride2D kv_stride(D);
@@ -2334,6 +2702,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
 #else
       pipe_barrier(PIPE_V);
 #endif
+#endif
       // Finish S_{i+1} = exp(g_last) * S_i + k_i_tilde^T @ v_i_new.
       // Torch-like:
       //   s_ub = s_ub + kv_ub
@@ -2350,7 +2719,18 @@ AICORE void GDN_CHUNK_H_KERNEL(
       }
 #else
       TADD(s_ub, s_ub, kv_ub);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      pipe_barrier(PIPE_V);
+      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+      if (ci + 1 < static_cast<int32_t>(num_chunks)) {
+        TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+      } else if constexpr (!StoreFinalStateCache || IsSameCacheT<StateCacheT, ComputeT>::value) {
+        TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_RINT);
+      }
+#else
       TCVT(s_ub_half, s_ub, pto::RoundMode::CAST_NONE);
+#endif
 #endif
 
       if (ci + 1 < static_cast<int32_t>(num_chunks)) {
@@ -2360,7 +2740,7 @@ AICORE void GDN_CHUNK_H_KERNEL(
         // can see S_{i+1}. Conceptually:
         //   S_handle[chunk_idx + 1, head] = S_{i+1}
         int64_t s_out_offset =
-            ((chunk_offset + ci + 1) * H + head) * DD;
+            ((chunk_offset + ci + 1) * H + head) * ChunkHStateSlotStride<D>();
         {
           GmShape2D s_out_shape(HalfC, D);
           GmStride2D s_out_stride(D);
@@ -2412,11 +2792,13 @@ AICORE void GDN_CHUNK_H_KERNEL(
           GmTensor2D<StateCacheT> cache_global(final_state_cache + cache_offset,
                                                cache_shape, cache_stride);
           if constexpr (IsSameCacheT<StateCacheT, float>::value) {
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
             if (num_chunks > 0) {
               TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
               set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
               wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
             }
+#endif
             DynVecTile<float, HalfC, D> cache_store(HalfC, D);
             TASSIGN(cache_store, S_UB);
             TSTORE(cache_global, cache_store);
@@ -2426,8 +2808,10 @@ AICORE void GDN_CHUNK_H_KERNEL(
             TSTORE(cache_global, cache_store);
           } else {
             if (num_chunks > 0) {
+#if !defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) || !defined(PTO_NPU_ARCH_A2A3) || defined(GDN_A5_KERNEL)
               TCVT(s_ub, s_ub_half, pto::RoundMode::CAST_NONE);
               pipe_barrier(PIPE_V);
+#endif
               TileUbDataND<StateCacheT, HalfC, D, HalfC, D> s_ub_cast;
               TASSIGN(s_ub_cast, S_UB_HALF);
               TCVT(s_ub_cast, s_ub, pto::RoundMode::CAST_RINT);
@@ -2450,6 +2834,12 @@ AICORE void GDN_CHUNK_H_KERNEL(
       }
       set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
       wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+#if defined(MEGA_CHUNK_GDN_A2A3_FP32_WS) && defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+      set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+#endif
 #if defined(GDN_A5_KERNEL)
       // The FS TSTORE reads S_UB_HALF asynchronously on the MTE3 pipe.  The
       // next work item on this block immediately reuses that UB region (H0

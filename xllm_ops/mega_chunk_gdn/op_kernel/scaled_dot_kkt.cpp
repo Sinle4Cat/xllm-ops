@@ -636,7 +636,11 @@ AICORE PTO_INLINE void kkt_kernel(
           TNEG(a_ub, a_ub);
           pipe_barrier(PIPE_V);
         }
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        TCVT(output_ub_half, a_ub, pto::RoundMode::CAST_RINT);
+#else
         TCVT(output_ub_half, a_ub, pto::RoundMode::CAST_NONE);
+#endif
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 
@@ -1274,7 +1278,11 @@ AICORE PTO_INLINE void kkt_kernel(
           pipe_barrier(PIPE_V);
         }
         // 4. Convert result back to ComputeT for output
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+        TCVT(a_ub_half, a_ub, pto::RoundMode::CAST_RINT);
+#else
         TCVT(a_ub_half, a_ub, pto::RoundMode::CAST_NONE);
+#endif
 
         // V→MTE3 sync: Vec computation done, safe for DMA store to begin
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

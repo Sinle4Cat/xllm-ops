@@ -965,7 +965,12 @@ AICORE void GDN_WY_FAST_KERNEL(
             // Form the beta-scaled tile that the later U = A2 * V matmul consumes.
             //   a2_ub = a1_ub * beta_2d_ub
             TMUL(a2_ub, a1_ub, beta_2d_ub);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            pipe_barrier(PIPE_V);
+            TCVT(a2_ub_half, a2_ub, pto::RoundMode::CAST_RINT);
+#else
             TCVT(a2_ub_half, a2_ub, pto::RoundMode::CAST_NONE);
+#endif
 
 #if defined(PTO_NPU_ARCH_A5)
             if (!first_iter) gdn_sync::AllocateVecGm(3);
@@ -1024,7 +1029,12 @@ AICORE void GDN_WY_FAST_KERNEL(
             // A1 keeps the same A columns but multiplies each one by exp(g_j) * beta_j.
             //   a1_ub = a1_ub * g_weight[None, :]
             TMUL(a1_ub, a1_ub, g_2d_ub);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            pipe_barrier(PIPE_V);
+            TCVT(a1_ub_half, a1_ub, pto::RoundMode::CAST_RINT);
+#else
             TCVT(a1_ub_half, a1_ub, pto::RoundMode::CAST_NONE);
+#endif
 
 #if defined(PTO_NPU_ARCH_A5)
             if (!first_iter) gdn_sync::AllocateVecGm(4);
@@ -1181,7 +1191,12 @@ AICORE void GDN_WY_FAST_KERNEL(
               a2_mte3_pending = false;
             }
 #endif
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            pipe_barrier(PIPE_V);
+            TCVT(a2_ub_half, a2_ub, pto::RoundMode::CAST_RINT);
+#else
             TCVT(a2_ub_half, a2_ub, pto::RoundMode::CAST_NONE);
+#endif
 
 #if defined(PTO_NPU_ARCH_A5)
             if (!first_iter_v) gdn_sync::AllocateVecGm(3);
@@ -1238,7 +1253,12 @@ AICORE void GDN_WY_FAST_KERNEL(
             pipe_barrier(PIPE_V);
             TCOLEXPAND(g_2d_ub, g_r_ub);
             TMUL(a1_ub, a1_ub, g_2d_ub);
+#if defined(PTO_NPU_ARCH_A2A3) && !defined(GDN_A5_KERNEL)
+            pipe_barrier(PIPE_V);
+            TCVT(a1_ub_half, a1_ub, pto::RoundMode::CAST_RINT);
+#else
             TCVT(a1_ub_half, a1_ub, pto::RoundMode::CAST_NONE);
+#endif
 
 #if defined(PTO_NPU_ARCH_A5)
             if (!first_iter_v) gdn_sync::AllocateVecGm(4);
